@@ -248,6 +248,33 @@ class StorageContract:
         assert pair.dst.read("big.bin") == payload
 
 
+    def test_failed_overwrite_keeps_previous_object(self, pair, monkeypatch) -> None:
+        """overwrite=True must not lose the destination object when the copy fails."""
+        from airflow.sdk import ObjectStoragePath
+
+        from aip132 import path_ops
+
+        payload = b"abcdefghijklmnopqrstuvwxyz" * 400
+        pair.src.write("big.bin", payload)
+        pair.dst.write("big.bin", b"previous")
+
+        def fail_copyfileobj(reader, writer, length=None):
+            chunk = reader.read(length or 1024)
+            if chunk:
+                writer.write(chunk)
+            raise RuntimeError("simulated mid-copy failure")
+
+        def fail_copy(self, dest, recursive=False, **kwargs):
+            raise RuntimeError("simulated mid-copy failure")
+
+        monkeypatch.setattr(path_ops.shutil, "copyfileobj", fail_copyfileobj)
+        monkeypatch.setattr(ObjectStoragePath, "copy", fail_copy)
+        with pytest.raises(RuntimeError, match="simulated mid-copy failure"):
+            _copy(pair.src, pair.dst, overwrite=True, chunk_size=32)
+        monkeypatch.undo()
+        pair.dst.refresh()
+        assert pair.dst.read("big.bin") == b"previous"
+
     def test_cross_store_streams(self, cross_pair, monkeypatch) -> None:
         cross_pair.src.write("a.txt", b"abcdefghijklmnopqrstuvwxyz")
         calls: list[str] = []
