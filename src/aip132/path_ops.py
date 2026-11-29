@@ -631,16 +631,55 @@ def _is_prefix(src: ObjectStoragePath, *, original: str | ObjectStoragePath | No
         return False
 
 
-def copy_single_file(src: ObjectStoragePath, dst: ObjectStoragePath, *, overwrite: bool) -> None:
-    """Copy one object the way ``FileTransferOperator.execute`` does.
+def _single_file_target(src: ObjectStoragePath, dst: ObjectStoragePath) -> ObjectStoragePath:
+    """The key ``ObjectStoragePath.copy`` would write for one source file.
 
-    ``overwrite=False`` raises when the destination file already exists.
-    The copy itself is ``src.copy(dst)``. The caller returns ``None``.
+    Same rules as upstream, so the destination key does not change:
+    same-store, ``file`` -> remote and remote -> ``file`` go through
+    ``fs.copy`` / ``put`` / ``get``, which write ``dst/<name>`` when ``dst``
+    is an existing directory. Remote -> remote goes through ``_cp_file``,
+    which writes ``dst/<full source key>`` when ``dst`` is a bucket root
+    or an existing directory.
+    """
+    fsspec_rules = src.samestore(dst) or src.protocol == "file" or dst.protocol == "file"
+    if fsspec_rules:
+        return dst / src.name if dst.is_dir() else dst
+    if dst.key.endswith(dst.sep) or not dst.key:
+        dst.mkdir(exist_ok=True, parents=True)
+        return dst / src.key
+    if dst.is_dir():
+        return dst / src.key
+    return dst
+
+
+def copy_single_file(
+    src: ObjectStoragePath,
+    dst: ObjectStoragePath,
+    *,
+    overwrite: bool,
+    chunk_size: int = DEFAULT_CHUNK_SIZE,
+) -> None:
+    """Copy one object with ``FileTransferOperator.execute``'s rules.
+
+    ``overwrite=False`` raises when ``dst`` is an existing file, the same
+    check upstream makes. The destination key is the one
+    ``ObjectStoragePath.copy`` would write (:func:`_single_file_target`).
+    The bytes go through :func:`copy_object`, so a failed copy leaves the
+    destination as it was: upstream's cross-store ``_cp_file`` and
+    remote -> ``file`` ``get`` can leave a truncated file instead. The
+    caller returns ``None``.
     """
     if not overwrite:
         if dst.exists() and dst.is_file():
             raise ValueError(f"Destination {dst} already exists")
-    src.copy(dst)
+    if not src.exists():
+        raise FileNotFoundError(f"{src} does not exist")
+    target = _single_file_target(src, dst)
+    # When overwrite is false and dst itself is the target, the check above
+    # established that nothing was there. Otherwise it is not known, and a
+    # failure never deletes.
+    dst_existed = False if (not overwrite and target is dst) else None
+    copy_object(src, target, chunk_size=chunk_size, dst_existed=dst_existed)
 
 
 def _duplicate_destination_keys(planned: Sequence[PlannedCopy]) -> list[str]:
@@ -757,7 +796,7 @@ def copy_path(
     src_path = resolve_storage_path(src, source_conn_id)
     dst_path = resolve_storage_path(dst, dest_conn_id)
     if not _is_prefix(src_path, original=src):
-        copy_single_file(src_path, dst_path, overwrite=overwrite)
+        copy_single_file(src_path, dst_path, overwrite=overwrite, chunk_size=chunk_size)
         if lineage is not None:
             lineage.append((src_path, dst_path))
         return None
