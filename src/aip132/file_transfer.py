@@ -60,9 +60,11 @@ from aip132.path_ops import (
 class FileTransferOperator(_FileTransferOperator):
     """Copy one object or a prefix. The copy itself is :func:`aip132.path_ops.copy_path`.
 
-    A single-file ``src`` matches the installed operator: ``overwrite`` false
-    raises when the destination file exists, the bytes move through
-    ``ObjectStoragePath.copy``, and ``execute`` returns ``None``.
+    A single-file ``src`` keeps the installed operator's contract:
+    ``overwrite`` false raises when the destination file exists, the
+    destination key is the one ``ObjectStoragePath.copy`` would write, and
+    ``execute`` returns ``None``. The bytes use the same writer as a prefix
+    copy, so a failed copy leaves the destination as it was.
 
     A prefix (trailing slash, or a directory) returns the copied destination
     keys. ``folder_markers`` defaults to ``skip``. ``overwrite`` false skips
