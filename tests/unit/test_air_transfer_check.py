@@ -285,3 +285,71 @@ def test_cli_fixes_a_file_and_keeps_a_flag(tmp_path: Path, capsys) -> None:
     assert main(["--fix", str(flagged)]) == 1
     assert flagged.read_text(encoding="utf-8") == original
     assert RULE in capsys.readouterr().out
+
+
+_IMPORT = "from airflow.providers.amazon.aws.operators.s3 import S3CopyObjectOperator\n"
+_TARGET_IMPORT = "from airflow.providers.common.io.operators.file_transfer import FileTransferOperator\n"
+
+
+def _fixed_call(indent: str, dst: str) -> str:
+    inner = indent + "    "
+    return (
+        "FileTransferOperator(\n"
+        f'{inner}task_id="c",\n'
+        f'{inner}src="s3://b/k",\n'
+        f'{inner}dst="{dst}",\n'
+        f'{inner}source_conn_id="aws_default",\n'
+        f'{inner}dest_conn_id="aws_default",\n'
+        f"{inner}overwrite=True,\n"
+        f"{indent})"
+    )
+
+
+def test_non_ascii_inside_the_call_keeps_the_rest_of_the_line() -> None:
+    """ast column offsets are UTF-8 bytes; the splice must use str indices."""
+    source = _IMPORT + (
+        't = S3CopyObjectOperator(task_id="c", source_bucket_key="s3://b/k",\n'
+        '    dest_bucket_key="s3://d/résumé.pdf"); y = 2\n'
+    )
+    fixed, findings = fix_source(source)
+    assert fixed == _TARGET_IMPORT + "t = " + _fixed_call("", "s3://d/résumé.pdf") + "; y = 2\n"
+    assert [finding.fixable for finding in findings if finding.line == 2] == [True]
+
+
+def test_non_ascii_before_the_call_on_the_same_line() -> None:
+    source = _IMPORT + (
+        'café = S3CopyObjectOperator(task_id="c", source_bucket_key="s3://b/k", '
+        'dest_bucket_key="s3://d/k")  # ünïcode\n'
+    )
+    fixed, findings = fix_source(source)
+    assert fixed == _TARGET_IMPORT + "café = " + _fixed_call("", "s3://d/k") + "  # ünïcode\n"
+    call = next(finding for finding in findings if finding.line == 2)
+    assert call.col == len("café = ") + 1
+
+
+def test_unicode_line_separator_in_an_earlier_string_does_not_shift_lines() -> None:
+    """str.splitlines splits on U+2028; the tokenizer does not."""
+    source = _IMPORT + 'note = "a b"\n' + (
+        't = S3CopyObjectOperator(task_id="c", source_bucket_key="s3://b/k", '
+        'dest_bucket_key="s3://d/k")\n'
+    )
+    fixed, _ = fix_source(source)
+    assert fixed == _TARGET_IMPORT + 'note = "a b"\n' + "t = " + _fixed_call("", "s3://d/k") + "\n"
+
+
+def test_cli_fix_keeps_crlf_line_endings(tmp_path: Path) -> None:
+    path = tmp_path / "dag.py"
+    path.write_bytes(_SAFE.replace("\n", "\r\n").encode("utf-8"))
+    assert main(["--fix", str(path)]) == 0
+    assert path.read_bytes() == _SAFE_FIXED.replace("\n", "\r\n").encode("utf-8")
+
+
+def test_cli_leaves_the_file_when_a_rewrite_would_not_parse(tmp_path: Path, monkeypatch, capsys) -> None:
+    from tools.air_transfer_check import checker
+
+    path = tmp_path / "dag.py"
+    path.write_text(_SAFE, encoding="utf-8")
+    monkeypatch.setattr(checker, "_render_call", lambda name, *args: f"{name}(")
+    assert main(["--fix", str(path)]) == 1
+    assert path.read_text(encoding="utf-8") == _SAFE
+    assert "file left unchanged" in capsys.readouterr().err

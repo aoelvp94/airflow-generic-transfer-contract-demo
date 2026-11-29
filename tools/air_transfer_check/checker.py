@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import ast
 import difflib
+import re
 import sys
 from collections.abc import Iterable, Sequence
 from dataclasses import dataclass
@@ -58,13 +59,38 @@ def check_source(source: str) -> list[Finding]:
     return _analyze(source)[0]
 
 
+class AutofixError(Exception):
+    """A rewrite did not produce valid Python. The source is left unchanged."""
+
+
 def fix_source(source: str) -> tuple[str, list[Finding]]:
-    """Rewrite safe calls. Flag-only calls stay as they were."""
+    """Rewrite safe calls. Flag-only calls stay as they were.
+
+    Raises :class:`AutofixError` instead of returning text that does not
+    parse, so a caller never writes a broken file.
+    """
     findings, edits = _analyze(source)
     if not edits:
         return source, findings
     rewritten = _apply(source, edits)
-    return _cleanup_imports(rewritten), findings
+    try:
+        cleaned = _cleanup_imports(rewritten)
+        ast.parse(cleaned)
+    except SyntaxError as exc:
+        raise AutofixError(f"autofix produced invalid Python at line {exc.lineno}: {exc.msg}") from exc
+    return cleaned, findings
+
+
+def _finding_col(node: ast.AST, source: str | None) -> int:
+    """1-based character column, as Ruff reports it. ``col_offset`` counts UTF-8 bytes."""
+    byte_col = getattr(node, "col_offset", 0) or 0
+    lineno = getattr(node, "lineno", None)
+    if source is None or not lineno:
+        return byte_col + 1
+    lines = _source_lines(source)
+    if lineno > len(lines):
+        return byte_col + 1
+    return _char_col(lines[lineno - 1], byte_col) + 1
 
 
 def _analyze(source: str) -> tuple[list[Finding], list[tuple[int, int, str]]]:
@@ -76,7 +102,7 @@ def _analyze(source: str) -> tuple[list[Finding], list[tuple[int, int, str]]]:
 
     for node in ast.walk(tree):
         if isinstance(node, ast.ImportFrom):
-            findings.extend(_import_findings(node, names))
+            findings.extend(_import_findings(node, names, source))
             continue
         if not isinstance(node, ast.Call):
             continue
@@ -85,13 +111,15 @@ def _analyze(source: str) -> tuple[list[Finding], list[tuple[int, int, str]]]:
             continue
         replacement = _replacement(spec, node, source, target)
         fixable = replacement is not None
-        findings.append(_finding(node, spec, fixable=fixable))
+        findings.append(_finding(node, spec, fixable=fixable, source=source))
         if replacement is not None:
             edits.append((*_span(source, node), replacement))
     return findings, edits
 
 
-def _import_findings(node: ast.ImportFrom, names: dict[str, OperatorSpec]) -> list[Finding]:
+def _import_findings(
+    node: ast.ImportFrom, names: dict[str, OperatorSpec], source: str
+) -> list[Finding]:
     found: list[Finding] = []
     module = node.module or ""
     for alias in node.names:
@@ -102,12 +130,17 @@ def _import_findings(node: ast.ImportFrom, names: dict[str, OperatorSpec]) -> li
         # A name bound from this import is flagged even when nothing calls it.
         if names.get(local) is not spec:
             continue
-        found.append(_finding(alias, spec, fixable=False, imported=True))
+        found.append(_finding(alias, spec, fixable=False, imported=True, source=source))
     return found
 
 
 def _finding(
-    node: ast.AST, spec: OperatorSpec, *, fixable: bool, imported: bool = False
+    node: ast.AST,
+    spec: OperatorSpec,
+    *,
+    fixable: bool,
+    imported: bool = False,
+    source: str | None = None,
 ) -> Finding:
     if fixable:
         tail = (
@@ -121,7 +154,7 @@ def _finding(
     return Finding(
         rule=RULE,
         line=node.lineno or 1,
-        col=(node.col_offset or 0) + 1,
+        col=_finding_col(node, source),
         operator=spec.name,
         message=f"{spec.name} is a per-pair transfer operator. {spec.hint}{tail}",
         fixable=fixable,
@@ -186,7 +219,7 @@ def _replacement(
     fields = _s3_copy_object_fields(call, source)
     if fields is None:
         return None
-    return _render_call(target, fields, _line_indent(source, call))
+    return _render_call(target, fields, _line_indent(source, call), _newline(source))
 
 
 def _s3_copy_object_fields(
@@ -254,25 +287,68 @@ def _py_string(value: str) -> str:
     return f'"{escaped}"'
 
 
-def _render_call(name: str, fields: Sequence[tuple[str, str]], indent: int) -> str:
+def _render_call(
+    name: str, fields: Sequence[tuple[str, str]], indent: int, newline: str = "\n"
+) -> str:
     base = " " * indent
     inner = base + "    "
     lines = [f"{name}("]
     for key, value in fields:
         lines.append(f"{inner}{key}={value},")
     lines.append(f"{base})")
-    return "\n".join(lines)
+    return newline.join(lines)
+
+
+_NEWLINE = re.compile(r"\r\n|\r|\n")
+
+
+def _newline(source: str) -> str:
+    """The file's line ending (its first one), so inserted text matches it."""
+    match = _NEWLINE.search(source)
+    return match.group(0) if match else "\n"
+
+
+def _skip_newline(source: str, end: int) -> int:
+    match = _NEWLINE.match(source, end)
+    return match.end() if match else end
+
+
+def _source_lines(source: str) -> list[str]:
+    """Lines as the Python tokenizer counts them, line endings kept.
+
+    ``str.splitlines`` also splits on ``\\f``, ``\\x1c``-``\\x1e``, ``\\x85``,
+    ``\\u2028`` and ``\\u2029``, which the tokenizer does not treat as line
+    breaks. A string literal containing one would shift every later line
+    against ``ast`` line numbers.
+    """
+    lines: list[str] = []
+    start = 0
+    for match in _NEWLINE.finditer(source):
+        lines.append(source[start : match.end()])
+        start = match.end()
+    if start < len(source):
+        lines.append(source[start:])
+    return lines
+
+
+def _char_col(line: str, byte_col: int) -> int:
+    """``ast`` column offsets are UTF-8 byte offsets. Convert one to ``str`` indices."""
+    return len(line.encode("utf-8")[:byte_col].decode("utf-8"))
+
+
+def _offset(lines: Sequence[str], lineno: int, byte_col: int) -> int:
+    return sum(len(lines[i]) for i in range(lineno - 1)) + _char_col(lines[lineno - 1], byte_col)
 
 
 def _line_indent(source: str, node: ast.AST) -> int:
-    line = source.splitlines()[node.lineno - 1]
+    line = _source_lines(source)[node.lineno - 1]
     return len(line) - len(line.lstrip(" "))
 
 
 def _span(source: str, node: ast.AST) -> tuple[int, int]:
-    lines = source.splitlines(keepends=True)
-    start = sum(len(lines[i]) for i in range(node.lineno - 1)) + node.col_offset
-    end = sum(len(lines[i]) for i in range(node.end_lineno - 1)) + node.end_col_offset
+    lines = _source_lines(source)
+    start = _offset(lines, node.lineno, node.col_offset)
+    end = _offset(lines, node.end_lineno, node.end_col_offset)
     return start, end
 
 
@@ -315,7 +391,7 @@ def _cleanup_imports(source: str) -> str:
             continue
         start, end = _statement_span(source, node)
         if kept:
-            edits.append((start, end, _render_from(node.module, kept) + "\n"))
+            edits.append((start, end, _render_from(node.module, kept) + _newline(source)))
         else:
             edits.append((start, end, ""))
     source = _apply(source, edits)
@@ -329,7 +405,7 @@ def _cleanup_imports(source: str) -> str:
     if _target_alias(tree):
         return source
     point = _insert_point(source, tree)
-    line = f"from {TARGET_MODULE} import {TARGET_NAME}\n"
+    line = f"from {TARGET_MODULE} import {TARGET_NAME}{_newline(source)}"
     return source[:point] + line + source[point:]
 
 
@@ -345,8 +421,7 @@ def _render_from(module: str, aliases: Sequence[ast.alias]) -> str:
 
 def _statement_span(source: str, node: ast.AST) -> tuple[int, int]:
     start, end = _span(source, node)
-    if end < len(source) and source[end] == "\n":
-        end += 1
+    end = _skip_newline(source, end)
     return start, end
 
 
@@ -365,8 +440,7 @@ def _insert_point(source: str, tree: ast.Module) -> int:
     if last is None:
         return 0
     _, end = _span(source, last)
-    if end < len(source) and source[end] == "\n":
-        end += 1
+    end = _skip_newline(source, end)
     return end
 
 
@@ -403,14 +477,21 @@ def main(argv: Sequence[str] | None = None) -> int:
         print("no Python files found", file=sys.stderr)
         return 1
     for path in files:
-        source = path.read_text(encoding="utf-8")
+        # Bytes, not read_text: universal-newline mode would turn \r\n into \n
+        # and --fix would rewrite every line ending in the file.
+        source = path.read_bytes().decode("utf-8")
         try:
             findings = check_source(source)
         except SyntaxError as exc:
             print(f"{path}:{exc.lineno}: syntax error: {exc.msg}", file=sys.stderr)
             exit_code = 1
             continue
-        rewritten, _ = fix_source(source)
+        try:
+            rewritten, _ = fix_source(source)
+        except AutofixError as exc:
+            print(f"{path}: {RULE} {exc}; file left unchanged", file=sys.stderr)
+            rewritten = source
+            exit_code = 1
         if args.diff and rewritten != source:
             diff = difflib.unified_diff(
                 source.splitlines(keepends=True),
@@ -420,7 +501,7 @@ def main(argv: Sequence[str] | None = None) -> int:
             )
             sys.stdout.writelines(diff)
         if args.fix and rewritten != source:
-            path.write_text(rewritten, encoding="utf-8")
+            path.write_bytes(rewritten.encode("utf-8"))
         for finding in findings:
             print(finding.format(str(path)))
         if args.fix:
