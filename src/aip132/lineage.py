@@ -32,6 +32,7 @@ A prefix name keeps the trailing slash from the URI the task was given.
 
 from __future__ import annotations
 
+from collections import OrderedDict
 from collections.abc import Sequence
 from typing import Any
 from urllib.parse import urlsplit
@@ -149,8 +150,12 @@ def _mapped_output_name(
 ) -> str | None:
     """Return the recorded destination key for ``dst``, if any.
 
-    Matching is by key form, not by position in ``output_names``. A trailing
-    slash stored on the returned key is preserved.
+    Matching is by key form (with or without a leading or trailing slash),
+    not by position in ``output_names``. A trailing slash stored on the
+    returned key is preserved. There is no suffix match: with
+    ``keep_structure=False`` or similar keys (``a/x.csv``, ``b/x.csv``) a
+    suffix can name the wrong destination. When no form matches, the name
+    from the path itself is used.
     """
     candidates = [dst_name, dst.key, getattr(dst, "path", "")]
     for candidate in candidates:
@@ -159,9 +164,6 @@ def _mapped_output_name(
         for form in _name_forms(str(candidate)):
             if form in name_by_form:
                 return name_by_form[form]
-    for form, name in name_by_form.items():
-        if form.endswith(dst_name) or (dst_name and dst_name.endswith(form)):
-            return name
     return None
 
 
@@ -184,10 +186,15 @@ def _lineage_cache_key(
     return (operator.dag_id, operator.task_id, run_id, map_index)
 
 
-_COPIED: dict[
+#: Most recent runs kept for a listener that holds another operator instance.
+#: A worker process runs many tasks; without a bound the cache grows for the
+#: life of the process when the complete hook never reads an entry.
+_COPIED_MAX = 256
+
+_COPIED: OrderedDict[
     tuple[str | None, str | None, str | None, int | None],
     tuple[list[tuple[ObjectStoragePath, ObjectStoragePath]], list[str] | None],
-] = {}
+] = OrderedDict()
 
 
 def start_facets(src: str | ObjectStoragePath, dst: str | ObjectStoragePath) -> Any:
@@ -207,13 +214,19 @@ def record_copied(
     same process. A listener in another process reads the task return value
     instead. The in-process cache is keyed by dag, task, run, and map index
     so mapped tasks and repeated runs do not reuse each other's pairs.
+    The complete hook pops the entry it reads, and only the most recent
+    ``_COPIED_MAX`` runs are kept.
     """
     names = list(result) if isinstance(result, list) else None
     operator._ol_pairs = list(pairs)
     operator._ol_output_names = names
     operator._ol_ran = True
     if operator.dag_id and operator.task_id:
-        _COPIED[_lineage_cache_key(operator, context)] = (list(pairs), names)
+        key = _lineage_cache_key(operator, context)
+        _COPIED[key] = (list(pairs), names)
+        _COPIED.move_to_end(key)
+        while len(_COPIED) > _COPIED_MAX:
+            _COPIED.popitem(last=False)
 
 
 def complete_facets(operator: Any, task_instance: Any = None) -> Any:
@@ -234,13 +247,16 @@ def complete_facets(operator: Any, task_instance: Any = None) -> Any:
 def _copied_pairs(
     operator: Any, task_instance: Any
 ) -> tuple[list[tuple[ObjectStoragePath, ObjectStoragePath]], list[str] | None] | None:
+    cache_key = _lineage_cache_key(operator, task_instance=task_instance)
     if getattr(operator, "_ol_ran", False):
+        _COPIED.pop(cache_key, None)
         pairs = list(getattr(operator, "_ol_pairs", []))
         names = getattr(operator, "_ol_output_names", None)
         if names is not None and len(names) != len(pairs):
             names = None
         return pairs, names
-    cached = _COPIED.get(_lineage_cache_key(operator, task_instance=task_instance))
+    # The complete hook runs once per task instance; the entry is not needed after.
+    cached = _COPIED.pop(cache_key, None)
     if cached is not None:
         pairs, names = cached
         return list(pairs), names
