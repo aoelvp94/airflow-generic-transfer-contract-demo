@@ -6,6 +6,7 @@ import os
 import uuid
 from datetime import datetime
 from pathlib import Path
+from typing import ClassVar
 
 _ROOT = Path(__file__).resolve().parents[2]
 os.environ.setdefault("AIRFLOW_HOME", str(_ROOT / ".airflow-aip132"))
@@ -20,6 +21,7 @@ pytest.importorskip("airflow.providers.common.io.operators.file_transfer")
 from airflow.providers.common.io.operators.file_transfer import FileTransferOperator
 from airflow.sdk import BaseOperator, DAG, ObjectStoragePath
 
+from aip132 import path_ops
 from aip132.file_transfer import PrefixFileTransferOperator
 from aip132.path_ops import (
     _attach_memory,
@@ -35,7 +37,6 @@ from aip132.path_ops import (
     plan_prefix_copy,
     resolve_storage_path,
 )
-from aip132 import path_ops
 
 pytestmark = pytest.mark.aip132
 
@@ -316,6 +317,76 @@ def test_azure_marker_listed_without_slash_keeps_its_slash(monkeypatch):
     assert markers == ["nested/"]
     assert sorted(item.relative for item in copied if not item.is_marker) == ["a.txt", "nested/b.txt"]
     assert not [item for item in plan_prefix_copy(src, dst, folder_markers="skip") if item.is_marker]
+
+
+def test_failed_local_same_store_overwrite_keeps_previous_file(store, monkeypatch):
+    """file and memory truncate on open, so the copy goes through a temp sibling."""
+    _backend, src, dst = store
+    _write(src, "a.txt", b"new-and-longer")
+    _write(dst, "a.txt", b"previous")
+
+    def fail_copy(self, dest, recursive=False, **kwargs):
+        with dest.open("wb") as target:
+            target.write(b"partial")
+        raise RuntimeError("simulated mid-copy failure")
+
+    monkeypatch.setattr(ObjectStoragePath, "copy", fail_copy)
+    with pytest.raises(RuntimeError, match="simulated mid-copy failure"):
+        copy_path(src, dst, overwrite=True)
+    monkeypatch.undo()
+    assert _read(dst, "a.txt") == b"previous"
+    names = [Path(name).name for name in _root(dst).fs.find(_root(dst).path)]
+    assert not [name for name in names if name.endswith(".part")], names
+    assert copy_path(src, dst, overwrite=True) == [ObjectStoragePath(f"{dst}a.txt").key]
+    assert _read(dst, "a.txt") == b"new-and-longer"
+
+
+def _recording_fs():
+    import fsspec
+
+    class _Recording(type(fsspec.filesystem("memory"))):
+        removed: ClassVar[list[str]] = []
+
+        def rm_file(self, path):
+            type(self).removed.append(path)
+
+    _Recording.removed = []
+    return _Recording(skip_instance_cache=True)
+
+
+def test_cleanup_never_uses_the_bucketless_key():
+    """``dst.key`` (``raw/a.txt``) would be read as bucket ``raw`` by s3fs."""
+    from airflow.sdk.io import attach
+
+    fs = _recording_fs()
+    conn_id = f"unit_rm_bucket_{uuid.uuid4().hex}"
+    attach(protocol="s3", conn_id=conn_id, fs=fs)
+    dst = ObjectStoragePath("s3://archive/raw/a.txt", conn_id=conn_id)
+    path_ops._remove_path(dst)
+    assert type(fs).removed == [dst.path]
+    assert "raw/a.txt" not in type(fs).removed
+
+
+@pytest.mark.parametrize("dst_existed", [True, None])
+def test_failed_object_store_copy_keeps_an_existing_key(monkeypatch, dst_existed):
+    from airflow.sdk.io import attach
+
+    fs = _recording_fs()
+    conn_id = f"unit_keep_key_{uuid.uuid4().hex}"
+    attach(protocol="s3", conn_id=conn_id, fs=fs)
+    src = ObjectStoragePath("s3://b/in/a.txt", conn_id=conn_id)
+    dst = ObjectStoragePath("s3://b/out/a.txt", conn_id=conn_id)
+
+    def fail_copy(self, dest, recursive=False, **kwargs):
+        raise RuntimeError("copy failed")
+
+    monkeypatch.setattr(ObjectStoragePath, "copy", fail_copy)
+    with pytest.raises(RuntimeError):
+        path_ops.copy_object(src, dst, dst_existed=dst_existed)
+    assert type(fs).removed == []
+    with pytest.raises(RuntimeError):
+        path_ops.copy_object(src, dst, dst_existed=False)
+    assert type(fs).removed == [dst.path]
 
 
 def test_destination_listing_does_not_stat_each_key():

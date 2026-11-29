@@ -26,6 +26,7 @@ from __future__ import annotations
 import fnmatch
 import os
 import shutil
+import uuid
 from collections.abc import Iterable, Mapping, Sequence
 from dataclasses import dataclass
 from typing import Any
@@ -416,62 +417,82 @@ def _copy_stream(reader: Any, writer: Any, chunk_size: int) -> None:
     shutil.copyfileobj(reader, writer, length=chunk_size)
 
 
-def _remove_partial(dst: ObjectStoragePath, *, trailing_slash: bool = False) -> None:
-    """Best-effort delete of a destination left behind by a failed write."""
-    targets: list[str] = []
-    raw = str(dst.path)
-    if trailing_slash and raw and not raw.endswith("/"):
-        targets.append(raw.rstrip("/") + "/")
-    if raw:
-        targets.append(raw)
-    key = getattr(dst, "key", None)
-    if key:
-        key_text = str(key)
-        if trailing_slash and not key_text.endswith("/"):
-            targets.append(key_text.rstrip("/") + "/")
-        targets.append(key_text)
-    seen: set[str] = set()
-    unique: list[str] = []
-    for target in targets:
-        if target not in seen:
-            seen.add(target)
-            unique.append(target)
-    fs = dst.fs
-    for target in unique:
-        for name in ("rm_file", "rm"):
-            remover = getattr(fs, name, None)
-            if not callable(remover):
-                continue
-            try:
-                remover(target)
-                break
-            except FileNotFoundError:
-                break
-            except TypeError:
-                try:
-                    remover(target, recursive=False)
-                    break
-                except Exception:
-                    continue
-            except Exception:
-                continue
-    unlink = getattr(dst, "unlink", None)
-    if callable(unlink):
-        try:
-            unlink(missing_ok=True)
-        except TypeError:
-            try:
-                unlink()
-            except Exception:
-                pass
-        except Exception:
-            pass
+def _local_like(path: ObjectStoragePath) -> bool:
+    """``file`` and ``memory`` open a write target in place and truncate it."""
+    return (path.protocol or "file") in _FILE_PROTOCOLS
+
+
+def _temp_sibling(dst: ObjectStoragePath) -> ObjectStoragePath:
+    """A hidden name next to ``dst`` for a write that is renamed into place."""
+    return dst.parent / f".{dst.name or 'object'}.aip132-{uuid.uuid4().hex}.part"
+
+
+def _remove_path(path: ObjectStoragePath, *, trailing_slash: bool = False) -> None:
+    """Best-effort delete of one key this call wrote.
+
+    Only ``path.path`` is used. It includes the bucket or container.
+    ``path.key`` does not, and a filesystem would read its first segment
+    as a bucket name.
+    """
+    target = str(path.path)
+    if trailing_slash and target and not target.endswith("/"):
+        target = target.rstrip("/") + "/"
+    if not target:
+        return
+    fs = path.fs
+    try:
+        fs.rm_file(target)
+    except FileNotFoundError:
+        pass
+    except Exception:
+        pass
     invalidate = getattr(fs, "invalidate_cache", None)
     if callable(invalidate):
         try:
             invalidate()
         except Exception:
             pass
+
+
+def _discard_writer(writer: Any) -> None:
+    """Drop a write that failed, without committing it.
+
+    fsspec's buffered files commit from ``close()``, and ``__exit__`` calls
+    ``close()`` even when the block raised, so ``with dst.open("wb")`` would
+    store the truncated bytes over the previous object. ``discard`` aborts
+    the multipart or resumable upload where the backend has one. Marking the
+    file closed stops ``__del__`` from committing it later. Nothing reaches
+    the destination key, so a previous object is left as it was.
+
+    ``ObjectStoragePath.open`` returns Airflow's ``_TrackingFileWrapper``.
+    Setting ``closed`` on the wrapper does not reach the fsspec file inside,
+    whose ``__del__`` would then commit, so the wrapper is unwrapped first.
+    """
+    seen = 0
+    while hasattr(type(writer), "__getattr__") and "_obj" in vars(writer) and seen < 4:
+        writer = vars(writer)["_obj"]
+        seen += 1
+    discard = getattr(writer, "discard", None)
+    if callable(discard):
+        try:
+            discard()
+        except Exception:
+            pass
+    try:
+        writer.closed = True
+    except Exception:
+        pass
+
+
+def _replace_from_temp(dst: ObjectStoragePath, write: Any) -> None:
+    """Write through a temp sibling and rename it onto ``dst`` on success."""
+    tmp = _temp_sibling(dst)
+    try:
+        write(tmp)
+        dst.fs.mv(str(tmp.path), str(dst.path))
+    except BaseException:
+        _remove_path(tmp)
+        raise
 
 
 def stream_copy(
@@ -482,16 +503,30 @@ def stream_copy(
 ) -> None:
     """Stream ``src`` to ``dst`` in fixed-size chunks.
 
-    A failed write deletes the partial destination so a later retry with
-    ``overwrite=False`` does not treat the leftover as a complete object.
+    A failed copy leaves ``dst`` as it was before the call: absent, or the
+    previous object. On object stores the write is committed only after the
+    last chunk and discarded on error. On ``file`` and ``memory``, which
+    truncate on open, the bytes go to a temp sibling that is renamed onto
+    ``dst`` once complete. A retry with ``overwrite=False`` therefore never
+    sees a truncated object.
     """
     _prepare_file_parent(dst)
-    try:
-        with src.open("rb") as reader, dst.open("wb") as writer:
+    if _local_like(dst):
+
+        def _write(target: ObjectStoragePath) -> None:
+            with src.open("rb") as reader, target.open("wb") as writer:
+                _copy_stream(reader, writer, chunk_size)
+
+        _replace_from_temp(dst, _write)
+        return
+    with src.open("rb") as reader:
+        writer = dst.open("wb")
+        try:
             _copy_stream(reader, writer, chunk_size)
-    except Exception:
-        _remove_partial(dst)
-        raise
+            writer.close()
+        except BaseException:
+            _discard_writer(writer)
+            raise
 
 
 def _write_empty_marker(dst: ObjectStoragePath, *, trailing_slash: bool) -> None:
@@ -522,6 +557,7 @@ def copy_object(
     chunk_size: int = DEFAULT_CHUNK_SIZE,
     marker: bool = False,
     trailing_slash: bool = False,
+    dst_existed: bool | None = None,
 ) -> None:
     """Copy one object.
 
@@ -529,22 +565,36 @@ def copy_object(
     Cross-store copies stream. A folder marker is written as an empty object;
     there is no body to stream. ``trailing_slash`` puts back the slash
     ``ObjectStoragePath`` removed from a marker key.
+
+    A failure never deletes an object that was at ``dst`` before the call.
+    ``dst_existed`` is what the caller's destination listing said. When it
+    is false, a key left behind by the failed write is removed. When it is
+    true or unknown (``None``), nothing at ``dst`` is deleted.
     """
+    created = dst_existed is False
     if marker:
         try:
             _write_empty_marker(dst, trailing_slash=trailing_slash)
         except Exception:
-            _remove_partial(dst, trailing_slash=trailing_slash)
+            if created:
+                _remove_path(dst, trailing_slash=trailing_slash)
             raise
         return
-    try:
-        if same_store(src, dst):
-            _prepare_file_parent(dst)
-            src.copy(dst)
-            return
+    if not same_store(src, dst):
         stream_copy(src, dst, chunk_size=chunk_size)
+        return
+    _prepare_file_parent(dst)
+    if _local_like(dst):
+        _replace_from_temp(dst, src.copy)
+        return
+    # Server-side copy on an object store replaces the key atomically. A
+    # key that is there after a failure was not there before only when this
+    # call created it.
+    try:
+        src.copy(dst)
     except Exception:
-        _remove_partial(dst, trailing_slash=trailing_slash)
+        if created:
+            _remove_path(dst)
         raise
 
 
@@ -641,7 +691,10 @@ def copy_prefix(
         folder_markers=folder_markers,
     )
     _raise_if_destination_collisions(planned)
-    existing = None if overwrite else list_destination_names(dst)
+    # One destination listing in both modes. ``overwrite=False`` skips the
+    # keys it names. A failed copy deletes only keys it did not name.
+    listed = list_destination_names(dst)
+    existing = None if overwrite else set(listed)
     copied: list[tuple[str, ObjectStoragePath, ObjectStoragePath]] = []
     for item in planned:
         if existing is not None and _known(item.destination, existing):
@@ -653,6 +706,7 @@ def copy_prefix(
             chunk_size=chunk_size,
             marker=item.is_marker,
             trailing_slash=slash,
+            dst_existed=_known(item.destination, listed),
         )
         key = item.destination.key
         # ``ObjectStoragePath.key`` drops the slash the listing stored.
