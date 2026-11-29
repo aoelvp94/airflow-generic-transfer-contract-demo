@@ -13,10 +13,14 @@ It forwards arguments and emits OpenLineage. `PrefixFileTransferOperator` is
 that same class, kept so existing imports and the example Dag do not change.
 The example Dag is `examples/aip132_s3_prefix_to_gcs.py`.
 
-Upstream `FileTransferOperator` still copies a single object via
-`src.copy(dst)`. A single-file `src` in this operator does that same call:
-`overwrite=False` raises when the destination file exists, and `execute`
-returns `None`.
+Upstream `FileTransferOperator` copies a single object via
+`src.copy(dst)`. A single-file `src` in this operator keeps that contract:
+`overwrite=False` raises the same `ValueError` when the destination file
+exists, the destination key is the one `src.copy(dst)` would write
+(including `dst/<name>` or `dst/<source key>` when `dst` is a directory), and
+`execute` returns `None`. The bytes go through the same writer as a prefix
+copy, so a failed copy leaves the destination as it was. Upstream's
+cross-store `_cp_file` and remote-to-`file` `get` can leave a truncated file.
 
 ## Layers
 
@@ -110,7 +114,7 @@ skipped are not in the list.
 | Item | In this demo | Still open |
 |---|---|---|
 | Prefix and glob | A trailing slash or a directory is listed with one `find(detail=True)`: object stores without `withdirs`, so only real objects are listed; `file` and `memory` with `withdirs=True`, and their directories are dropped by the plan. `match_glob` filters that listing. | A prefix that is not a directory and has no trailing slash is still a single key. `fnmatch` is not a `**` glob. |
-| Overwrite versus skip | Prefix `overwrite=False` compares planned destination paths to one destination listing and leaves existing keys unchanged. `True` replaces them. A flatten collision (`keep_structure=False`, two source keys with the same basename) raises `ValueError` listing the clashing destination keys before anything is copied. A failed prefix copy leaves each destination key as it was before the call, in both modes. On object stores the write commits only after the last chunk; on error it is discarded (s3fs aborts the multipart upload, gcsfs cancels the resumable upload, adlfs never commits the block list), so neither a truncated object nor a delete replaces the previous one. `file` and `memory` truncate on open, so the copy goes to a hidden temp sibling (`.<name>.aip132-<hex>.part`) and is renamed onto the key once complete. A key the destination listing did not name is removed if a failed same-store copy left one; a key it did name is never deleted. Both modes take one destination listing for this. | Single-file `overwrite=False` still raises, matching upstream. The single-file path is still upstream's `src.copy(dst)`: a failed cross-store single-file copy can still commit a truncated object, as it does in the installed operator. |
+| Overwrite versus skip | Prefix `overwrite=False` compares planned destination paths to one destination listing and leaves existing keys unchanged. `True` replaces them. A flatten collision (`keep_structure=False`, two source keys with the same basename) raises `ValueError` listing the clashing destination keys before anything is copied. A failed prefix copy leaves each destination key as it was before the call, in both modes. On object stores the write commits only after the last chunk; on error it is discarded (s3fs aborts the multipart upload, gcsfs cancels the resumable upload, adlfs never commits the block list), so neither a truncated object nor a delete replaces the previous one. `file` and `memory` truncate on open, so the copy goes to a hidden temp sibling (`.<name>.aip132-<hex>.part`) and is renamed onto the key once complete. A key the destination listing did not name is removed if a failed same-store copy left one; a key it did name is never deleted. Both modes take one destination listing for this. | Single-file `overwrite=False` still raises, matching upstream. A single file uses the same failure-safe writer as a prefix. As upstream, the `overwrite=False` check looks at `dst` itself, so a directory `dst` does not protect `dst/<name>`. |
 | Folder-marker rule | Markers are classified from that one listing: directory rows, names ending in `/`, and empty (or unknown-size) names that have a listed child. A zero-byte file with no children is copied. The classifier does not call `info`. `find(withdirs=True)` also reports a synthetic directory next to the zero-byte marker object (`nested` and `nested/`). `folder_markers=copy` writes the object key once. Object stores are listed without `withdirs`, because `withdirs=True` adds a `type=directory` row for every prefix, and on adlfs that row is identical to the row for a real marker blob. Without it, S3 and GCS list the marker as `nested/`, and adlfs lists it as `nested` (`type=file`, size 0, slash stripped); the slash is put back for `abfs`/`az`. adlfs also lists a zero-byte blob `nested` that has children exactly that way, so on Azure such a blob is treated as the marker `nested/`. Implicit prefixes are never listed, so they are never copied. The write uses `fs.pipe`, because `s3fs.open` drops a trailing slash. Unit tests cover `file://` / `memory://` (a listed marker key is copied; a directory entry is not). Integration tests cover every S3, GCS, and Azure emulator pair, next to `skip`, and the returned key matches the native destination key, slash included. | `file://` and `memory://` directories are not objects, so they are skipped even when the policy is `copy`. Opening a cross-store object can still stat inside fsspec. |
 | Report what was copied | Prefix `execute` returns the destination keys. The S3→GCS demo prints them and checks the destination listing. `just aip132-e2e` triggers the example Dag on a real scheduler and reads the same list from the REST API. | Single-file `execute` returns `None`, matching upstream, so that XCom is null. |
 | Native fast path | When `samestore` is true (same protocol and connection id), each object is `ObjectStoragePath.copy`, which calls `fs.copy`. A folder marker is an empty `PUT` rather than `fs.copy`, because there is no body to copy server-side. | This is same-store `fs.copy`, not a transfer service such as Storage Transfer Service. There is no hook method yet for "this backend can copy natively" beyond `samestore`. |
@@ -169,7 +173,9 @@ on its own). A backend subclasses it and provides three fixtures:
 | `cross_pair` | Pairs that do not. The copy must stream and must not call `ObjectStoragePath.copy`. |
 
 Each case calls `copy_path` directly. The cases are: single-file parity with
-the installed `FileTransferOperator` (return `None`, same overwrite error),
+the installed `FileTransferOperator` (return `None`, same overwrite error,
+same destination key when `dst` is a directory), a failed single-file or
+prefix overwrite leaving the previous object in place,
 prefix copy, glob filtering, `overwrite=False` leaving an existing key
 unchanged, `keep_structure` true and false, `folder_markers=skip` and
 `folder_markers=copy` (a zero-byte file with no children is copied either
@@ -199,7 +205,7 @@ Suggested incremental PRs against `apache/airflow`:
 2. **Task SDK, one listing.** `list_entries`: one `find(detail=True)` (object stores without `withdirs`, so implicit prefixes are never rows), then the classifier. Assert it does not call `info` or `exists`.
 3. **Task SDK, the plan.** `plan_prefix_copy`: `match_glob`, `keep_structure`, `folder_markers`. No bytes move. `file` and `memory` directory rows are not object keys and stay out of the plan even when the policy is `copy`.
 4. **Task SDK, copy one planned key.** Same-store `ObjectStoragePath.copy`. Cross-store is the `shutil.copyfileobj` loop from `_cp_file`, opening the planned keys rather than calling `_cp_file` (that method stats `is_dir` and may append the source key). A marker keeps the trailing slash the listing stored (`fs.pipe` where `open` strips it).
-5. **Task SDK, `copy_prefix` and `copy_path`.** `overwrite=False` compares the plan to one destination listing and skips those keys. The return value is the copied destination keys. A single file matches today's `FileTransferOperator.execute` and returns `None`. A `@task` can call `copy_path` with no operator imported.
+5. **Task SDK, `copy_prefix` and `copy_path`.** `overwrite=False` compares the plan to one destination listing and skips those keys. The return value is the copied destination keys. A single file keeps today's `FileTransferOperator.execute` contract (same error, same destination key, `None`) and uses the same failure-safe writer. A `@task` can call `copy_path` with no operator imported.
 6. **common.io, the operator.** `FileTransferOperator` grows `match_glob`, `keep_structure`, `folder_markers`, and `chunk_size`, calls `copy_path`, and returns the keys. No subclass, and no `isinstance` or per-backend branch in the operator. Single-file behaviour stays.
 7. **common.io, OpenLineage.** Start names the configured path and does not list. Complete names each copied key. `s3` / `gs` / `abfss` / `wasbs` as in `src/aip132/lineage.py`. Single-file `file`, `s3`, and `gs` stay identical to today's start facets.
 8. **common.io tests, the conformance class.** The `StorageContract` mixin, parametrized by `file` and `memory` in the unit job and by `s3`, `gs`, and `abfs` where those backends are configured. New stores plug in by fixture, not by a new test module.

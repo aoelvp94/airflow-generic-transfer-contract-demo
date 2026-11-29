@@ -72,6 +72,87 @@ class StorageContract:
         else:
             raise AssertionError("copy_path overwrite=False did not raise")
 
+    def test_single_file_failed_overwrite_keeps_previous_object(self, pair, monkeypatch) -> None:
+        """A failed single-file copy must leave the destination file as it was.
+
+        Failures are injected the way real backends fail: a same-store copy
+        on ``file`` / ``memory`` writes part of its target and then raises (a
+        local copy is not atomic); a same-store copy on an object store raises
+        without touching the key (a server-side copy is atomic); a cross-store
+        copy loses its source stream after the first chunk.
+        """
+        from airflow.sdk import ObjectStoragePath
+
+        pair.src.write("one.txt", b"abcdefghijklmnopqrstuvwxyz" * 400)
+        pair.dst.write("one.txt", b"previous")
+        src_file = child_uri(pair.src, "one.txt")
+        dst_file = child_uri(pair.dst, "one.txt")
+        src_path = resolve_storage_path(src_file, pair.src.conn_id)
+        dst_path = resolve_storage_path(dst_file, pair.dst.conn_id)
+
+        if src_path.samestore(dst_path):
+
+            def fail_copy(self, dest, recursive=False, **kwargs):
+                if (dest.protocol or "file") in {"file", "local", "memory"}:
+                    with dest.open("wb") as target:
+                        target.write(b"partial")
+                raise RuntimeError("simulated mid-copy failure")
+
+            monkeypatch.setattr(ObjectStoragePath, "copy", fail_copy)
+        else:
+            fs_type = type(src_path.fs)
+            real_open = fs_type.open
+
+            class _FailAfterFirstRead:
+                def __init__(self, inner) -> None:
+                    self._inner = inner
+                    self._reads = 0
+
+                def read(self, size=-1):
+                    self._reads += 1
+                    if self._reads > 1:
+                        raise RuntimeError("simulated mid-copy failure")
+                    return self._inner.read(32)
+
+                def __enter__(self):
+                    return self
+
+                def __exit__(self, *exc):
+                    self._inner.close()
+                    return False
+
+                def __getattr__(self, name):
+                    return getattr(self._inner, name)
+
+            def failing_open(self, path, mode="rb", *args, **kwargs):
+                handle = real_open(self, path, mode, *args, **kwargs)
+                if "r" in mode and str(path).rstrip("/").endswith("one.txt"):
+                    return _FailAfterFirstRead(handle)
+                return handle
+
+            monkeypatch.setattr(fs_type, "open", failing_open)
+        with pytest.raises(RuntimeError, match="simulated mid-copy failure"):
+            _copy_files(pair.src, pair.dst, src_file, dst_file, overwrite=True, chunk_size=32)
+        monkeypatch.undo()
+        pair.dst.refresh()
+        assert pair.dst.read("one.txt") == b"previous"
+
+    def test_single_file_into_directory_writes_upstream_key(self, pair) -> None:
+        """An existing directory destination gets the key upstream would write."""
+        pair.src.write("one.txt", b"payload")
+        src_file = child_uri(pair.src, "one.txt")
+        upstream_root = pair.dst.sibling()
+        for root in (pair.dst, upstream_root):
+            root.write("into/keep.txt", b"keep")
+            root.refresh()
+        _execute_upstream(pair, src_file, child_uri(upstream_root, "into"), overwrite=True)
+        assert _copy_files(pair.src, pair.dst, src_file, child_uri(pair.dst, "into"), overwrite=True) is None
+        pair.dst.refresh()
+        upstream_root.refresh()
+        upstream_keys = _listed_files(upstream_root)
+        assert len(upstream_keys) == 2, upstream_keys
+        assert _listed_files(pair.dst) == upstream_keys
+
     def test_prefix_copy_returns_keys_and_bytes(self, pair) -> None:
         _seed_files(pair.src)
         copied = _copy(pair.src, pair.dst, overwrite=True)
