@@ -30,9 +30,12 @@ from aip132.path_ops import (
     copy_files,
     copy_path,
     list_destination_names,
+    list_entries,
     list_prefix_once,
+    plan_prefix_copy,
     resolve_storage_path,
 )
+from aip132 import path_ops
 
 pytestmark = pytest.mark.aip132
 
@@ -264,6 +267,55 @@ def test_list_prefix_once_does_not_stat_each_key():
     assert "bucket/pre/nested" in markers
     assert "bucket/pre/empty.txt" in files
     assert "bucket/pre/a.txt" in files
+
+
+@pytest.mark.parametrize(
+    ("protocol", "expected"),
+    [("s3", False), ("gs", False), ("abfs", False), ("file", True), ("memory", True)],
+)
+def test_object_stores_are_listed_without_withdirs(protocol, expected):
+    """withdirs=True invents directory rows that adlfs makes identical to markers."""
+
+    class _FS:
+        def __init__(self) -> None:
+            self.kwargs: list[dict] = []
+
+        def find(self, prefix, detail=True, **kwargs):
+            self.kwargs.append(kwargs)
+            return {}
+
+    class _Path:
+        path = "bucket/pre"
+
+    path = _Path()
+    path.fs = _FS()
+    path.protocol = protocol
+    list_entries(path)  # type: ignore[arg-type]
+    list_destination_names(path)  # type: ignore[arg-type]
+    assert [kw.get("withdirs", False) for kw in path.fs.kwargs] == [expected, expected]
+
+
+def test_azure_marker_listed_without_slash_keeps_its_slash(monkeypatch):
+    """adlfs lists the marker blob ``nested/`` as ``nested`` (type file, size 0)."""
+    import fsspec
+    from airflow.sdk.io import attach
+
+    attach(protocol="abfs", conn_id="unit_abfs_marker", fs=fsspec.filesystem("memory"))
+    src = ObjectStoragePath("abfs://ctr/pre/", conn_id="unit_abfs_marker")
+    dst = ObjectStoragePath("abfs://ctr/out/", conn_id="unit_abfs_marker")
+    assert src.protocol == "abfs"
+    rows = [
+        {"name": "ctr/pre/a.txt", "size": 1, "type": "file"},
+        {"name": "ctr/pre/nested", "size": 0, "type": "file"},
+        {"name": "ctr/pre/nested/b.txt", "size": 1, "type": "file"},
+    ]
+    monkeypatch.setattr(path_ops, "_fs_prefix", lambda fs, path: str(path).rstrip("/"))
+    monkeypatch.setattr(path_ops, "list_entries", lambda path: classify_folder_markers(rows))
+    copied = plan_prefix_copy(src, dst, folder_markers="copy")
+    markers = [item.relative for item in copied if item.is_marker]
+    assert markers == ["nested/"]
+    assert sorted(item.relative for item in copied if not item.is_marker) == ["a.txt", "nested/b.txt"]
+    assert not [item for item in plan_prefix_copy(src, dst, folder_markers="skip") if item.is_marker]
 
 
 def test_destination_listing_does_not_stat_each_key():

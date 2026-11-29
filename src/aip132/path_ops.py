@@ -42,6 +42,10 @@ FOLDER_MARKER_POLICIES = (_MARKER_SKIP, _MARKER_COPY)
 # directories still are (the zero-byte marker), so they stay copyable.
 _FILE_PROTOCOLS = {"file", "local", "memory"}
 _DIRECTORY_TYPES = {"directory", "dir"}
+# adlfs strips the trailing slash from a blob name, so a marker blob
+# ``nested/`` is listed as ``nested`` (type ``file``, size 0). The slash is
+# part of the Azure blob name and is put back before the copy.
+_SLASH_STRIPPING_PROTOCOLS = {"abfs", "abfss", "az", "adl"}
 
 
 @dataclass(frozen=True)
@@ -101,12 +105,26 @@ def _fs_prefix(fs: Any, path: str) -> str:
     return str(raw).rstrip("/")
 
 
-def _find_once(fs: Any, prefix: str) -> Any:
-    """One ``find``. ``withdirs=True`` includes directory entries when supported."""
+def _find_once(fs: Any, prefix: str, *, withdirs: bool) -> Any:
+    """One ``find``.
+
+    Object stores are listed with ``withdirs=False``: only real objects,
+    including zero-byte marker keys. ``withdirs=True`` adds a synthetic
+    directory row for every prefix, and on adlfs that row is identical to
+    the row for a real marker blob, so the two cannot be told apart.
+    ``file`` and ``memory`` keep ``withdirs=True``; their directories are
+    not objects and are filtered out by the plan.
+    """
+    if not withdirs:
+        return fs.find(prefix, detail=True)
     try:
         return fs.find(prefix, detail=True, withdirs=True)
     except TypeError:
         return fs.find(prefix, detail=True)
+
+
+def _lists_directories(path: Any) -> bool:
+    return (getattr(path, "protocol", None) or "file") in _FILE_PROTOCOLS
 
 
 def _coerce_find(found: Any) -> list[dict[str, Any]]:
@@ -175,9 +193,13 @@ def collapse_marker_aliases(entries: Sequence[Mapping[str, Any]]) -> list[dict[s
     not a marker object, and is dropped. Rewriting it to ``nested/`` would
     materialize a key the source never had.
 
-    A real slashed blob that a backend lists as a file (adlfs often strips
-    the trailing slash and keeps ``type=file``) is kept as that file row.
-    A non-marker is never rewritten.
+    :func:`list_entries` lists object stores without ``withdirs``, so these
+    directory rows only come from ``file`` / ``memory`` listings or from
+    callers that pass their own rows.
+
+    adlfs lists a marker blob ``nested/`` as ``nested``, ``type=file``,
+    size 0. That row is kept here, and :func:`plan_prefix_copy` puts the
+    slash back. A non-marker is never rewritten.
     """
     kept: list[dict[str, Any]] = []
     markers: dict[str, list[dict[str, Any]]] = {}
@@ -238,7 +260,7 @@ def list_entries(src: ObjectStoragePath) -> list[dict[str, Any]]:
     fs = src.fs
     prefix = _fs_prefix(fs, src.path)
     try:
-        found = _find_once(fs, prefix)
+        found = _find_once(fs, prefix, withdirs=_lists_directories(src))
     except FileNotFoundError:
         return []
     rows = [row for row in _coerce_find(found) if _is_under(str(row["name"]), prefix)]
@@ -288,7 +310,7 @@ def list_destination_names(dst: ObjectStoragePath) -> set[str]:
     fs = dst.fs
     prefix = _fs_prefix(fs, dst.path)
     try:
-        found = _find_once(fs, prefix)
+        found = _find_once(fs, prefix, withdirs=_lists_directories(dst))
     except FileNotFoundError:
         return set()
     if isinstance(found, dict):
@@ -338,9 +360,17 @@ def plan_prefix_copy(
         rel = relative_key(str(entry["name"]), prefix)
         if not rel:
             continue
+        is_marker = bool(entry["is_marker"])
+        if (
+            is_marker
+            and protocol in _SLASH_STRIPPING_PROTOCOLS
+            and entry["type"] not in _DIRECTORY_TYPES
+            and not rel.endswith("/")
+        ):
+            # adlfs listed the marker blob ``rel/`` without its slash.
+            rel += "/"
         if not _glob_match(rel, match_glob):
             continue
-        is_marker = bool(entry["is_marker"])
         if is_marker and folder_markers == _MARKER_SKIP:
             continue
         if (
