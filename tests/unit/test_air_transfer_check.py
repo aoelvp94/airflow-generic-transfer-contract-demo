@@ -353,3 +353,70 @@ def test_cli_leaves_the_file_when_a_rewrite_would_not_parse(tmp_path: Path, monk
     assert main(["--fix", str(path)]) == 1
     assert path.read_text(encoding="utf-8") == _SAFE
     assert "file left unchanged" in capsys.readouterr().err
+
+
+_S3_MOD = "airflow.providers.amazon.aws.operators"
+
+
+def test_module_from_import_attribute_call_is_flagged_and_fixed() -> None:
+    """``from …operators import s3`` then ``s3.S3CopyObjectOperator(...)``."""
+    source = (
+        f"from {_S3_MOD} import s3\n\n"
+        't = s3.S3CopyObjectOperator(task_id="c", source_bucket_key="s3://b/k", '
+        'dest_bucket_key="s3://d/k")\n'
+    )
+    findings = check_source(source)
+    assert [(f.line, f.operator, f.fixable) for f in findings] == [(3, "S3CopyObjectOperator", True)]
+    fixed, _ = fix_source(source)
+    # The module import is left in place, as for ``import … as s3ops``.
+    assert fixed == (
+        f"from {_S3_MOD} import s3\n" + _TARGET_IMPORT + "\n" + "t = " + _fixed_call("", "s3://d/k") + "\n"
+    )
+
+
+def test_aliased_and_deeper_module_chains_are_flagged() -> None:
+    source = (
+        f"from {_S3_MOD} import s3 as s3m\n"
+        "from airflow.providers.amazon.aws import operators\n"
+        's3m.S3CopyPrefixOperator(task_id="p", source_bucket_name="a", source_bucket_key="in/",\n'
+        '    dest_bucket_name="b", dest_bucket_key="out/")\n'
+        'operators.s3.S3CopyPrefixOperator(task_id="q", source_bucket_name="a",\n'
+        '    source_bucket_key="in/", dest_bucket_name="b", dest_bucket_key="out/")\n'
+    )
+    findings = check_source(source)
+    assert [(f.line, f.operator, f.fixable) for f in findings] == [
+        (3, "S3CopyPrefixOperator", False),
+        (5, "S3CopyPrefixOperator", False),
+    ]
+    assert fix_source(source)[0] == source
+
+
+def test_partial_expand_is_flagged_and_never_rewritten() -> None:
+    """Dynamic task mapping: a rewrite would drop .expand(), so it is flag-only."""
+    source = (
+        f"from {_S3_MOD}.s3 import S3CopyObjectOperator\n"
+        f"from {_S3_MOD} import s3\n\n"
+        'one = S3CopyObjectOperator.partial(task_id="m", source_bucket_key="s3://b/k").expand(\n'
+        '    dest_bucket_key=["s3://d/1", "s3://d/2"]\n'
+        ")\n"
+        's3.S3CopyPrefixOperator.partial(task_id="p").expand_kwargs([{"source_bucket_key": "in/"}])\n'
+    )
+    findings = [f for f in check_source(source) if f.line > 2]
+    assert [(f.line, f.operator, f.fixable) for f in findings] == [
+        (4, "S3CopyObjectOperator", False),
+        (7, "S3CopyPrefixOperator", False),
+    ]
+    assert all("mapping" in f.message for f in findings)
+    assert fix_source(source)[0] == source
+
+
+def test_unrelated_modules_named_like_providers_stay_quiet() -> None:
+    source = (
+        "from mypkg import s3\n"
+        "from . import operators\n"
+        "from airflow.providers.common.io.operators.file_transfer import FileTransferOperator\n"
+        "s3.S3CopyObjectOperator(task_id='x')\n"
+        "operators.s3.S3CopyObjectOperator(task_id='y')\n"
+        "FileTransferOperator.partial(task_id='z').expand(src=['s3://a/b'])\n"
+    )
+    assert check_source(source) == []

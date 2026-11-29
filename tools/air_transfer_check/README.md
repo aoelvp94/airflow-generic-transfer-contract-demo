@@ -35,6 +35,24 @@ module this repository maps:
 
 `FileTransferOperator` and `PrefixFileTransferOperator` are not flagged.
 
+A call is recognised through any of these bindings:
+
+| Binding | Call |
+|---|---|
+| `from airflow.providers.amazon.aws.operators.s3 import S3CopyObjectOperator [as X]` | `S3CopyObjectOperator(...)`, `X(...)` |
+| `from airflow.providers.amazon.aws.operators import s3 [as m]` | `s3.S3CopyObjectOperator(...)`, `m.S3CopyObjectOperator(...)` |
+| `from airflow.providers.amazon.aws import operators` | `operators.s3.S3CopyObjectOperator(...)` |
+| `import airflow.providers.amazon.aws.operators.s3 as m` | `m.S3CopyObjectOperator(...)` |
+| no import (fully qualified) | `airflow.providers.amazon.aws.operators.s3.S3CopyObjectOperator(...)` |
+
+Dynamic task mapping, `Operator.partial(...).expand(...)` (or
+`.expand_kwargs(...)`), is reported on the `.partial(...)` call and is never
+rewritten: replacing the `partial(...)` arguments with a plain
+`FileTransferOperator(...)` would drop the mapping. A module bound from a
+relative import (`from . import s3`) or from another package is not a
+provider module and is not resolved. A module import is left in place after
+a rewrite, even if nothing else uses it.
+
 ## Why only one shape is rewritten
 
 `replace`, prefix layout, flatten, and folder-marker policy are not the same

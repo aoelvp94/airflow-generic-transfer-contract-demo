@@ -106,6 +106,12 @@ def _analyze(source: str) -> tuple[list[Finding], list[tuple[int, int, str]]]:
             continue
         if not isinstance(node, ast.Call):
             continue
+        mapped = _mapped_operator(node.func, names, modules)
+        if mapped is not None:
+            # ``Operator.partial(...).expand(...)``: dynamic task mapping. The
+            # rewrite would drop the mapping, so this is never fixable.
+            findings.append(_finding(node, mapped, fixable=False, mapped=True, source=source))
+            continue
         spec = _resolve_call(node.func, names, modules)
         if spec is None:
             continue
@@ -140,9 +146,12 @@ def _finding(
     *,
     fixable: bool,
     imported: bool = False,
+    mapped: bool = False,
     source: str | None = None,
 ) -> Finding:
-    if fixable:
+    if mapped:
+        tail = " Dynamic task mapping (.partial/.expand) is flagged only; no autofix."
+    elif fixable:
         tail = (
             " Autofix rewrites this call to FileTransferOperator with "
             "overwrite=True and s3:// URIs."
@@ -169,10 +178,18 @@ def _bindings(
     for node in ast.walk(tree):
         if isinstance(node, ast.ImportFrom):
             module = node.module or ""
+            if node.level:
+                # A relative import is not one of the provider modules.
+                continue
             for alias in node.names:
                 spec = lookup(module, alias.name)
+                local = alias.asname or alias.name
                 if spec is not None:
-                    names[alias.asname or alias.name] = spec
+                    names[local] = spec
+                elif module and alias.name != "*":
+                    # ``from airflow.providers.amazon.aws.operators import s3``
+                    # binds a module; ``s3.S3CopyObjectOperator`` then resolves.
+                    modules[local] = f"{module}.{alias.name}"
         elif isinstance(node, ast.Import):
             for alias in node.names:
                 if alias.asname:
@@ -187,17 +204,31 @@ def _resolve_call(
 ) -> OperatorSpec | None:
     if isinstance(func, ast.Name):
         return names.get(func.id)
-    if isinstance(func, ast.Attribute) and isinstance(func.value, ast.Name):
-        module = modules.get(func.value.id)
-        if module is not None:
-            return lookup(module, func.attr)
     dotted = _dotted(func)
     if dotted is None:
         return None
+    head, sep, rest = dotted.partition(".")
+    if sep and head in modules:
+        # Expand the bound module: ``s3.X`` or ``operators.s3.X``.
+        dotted = f"{modules[head]}.{rest}"
     for spec in OPERATORS.values():
         if dotted == f"{spec.module}.{spec.name}":
             return spec
     return None
+
+
+_MAPPING_METHODS = {"partial"}
+
+
+def _mapped_operator(
+    func: ast.AST,
+    names: dict[str, OperatorSpec],
+    modules: dict[str, str],
+) -> OperatorSpec | None:
+    """The operator behind ``Operator.partial(...)``, if it is a mapped pair operator."""
+    if not isinstance(func, ast.Attribute) or func.attr not in _MAPPING_METHODS:
+        return None
+    return _resolve_call(func.value, names, modules)
 
 
 def _dotted(node: ast.AST) -> str | None:
