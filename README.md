@@ -27,6 +27,7 @@ microsoft-azure providers. Write-up: [docs/AIP-132-demo.md](docs/AIP-132-demo.md
 copies an S3 prefix to GCS when the emulators are up. `just aip132-e2e`
 runs that Dag through an Airflow 3.4 scheduler and checks the XCom and an
 OpenLineage console event, then tears the stack down.
+[Experimental database bulk copy](docs/aip132-db-to-db-bulk.md): hook stream contracts, PostgreSQL COPY and a generic bulk operator.
 
 ## Quick start
 

@@ -14,6 +14,7 @@ dependencies = [
 ]
 
 [project.optional-dependencies]
+sql-bulk = ["psycopg[binary]>=3.1,<4"]
 iceberg = ["pyiceberg[pyarrow,sql-sqlite]", "pyarrow"]
 emulators = [
   "s3fs>=2024.1.0",
