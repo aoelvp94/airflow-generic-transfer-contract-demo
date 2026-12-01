@@ -5,6 +5,7 @@ from collections.abc import Iterator
 import pytest
 
 from generic_transfer.sql_bulk import BulkCopyOperator, PostgresBulkHook, copy_to
+
 from .conformance import BulkContract
 
 pytestmark = pytest.mark.integration
@@ -94,6 +95,7 @@ def test_three_hundred_thousand_rows_without_row_materialization(bulk_case):
         bulk_format = bulk_case.source.bulk_format
         outstanding = 0
         blocks = 0
+        bytes_read = 0
 
         def iter_copy_out(self, sql):
             for block in bulk_case.source.iter_copy_out(sql):
@@ -101,6 +103,7 @@ def test_three_hundred_thousand_rows_without_row_materialization(bulk_case):
                 assert isinstance(block, bytes)
                 self.outstanding += 1
                 self.blocks += 1
+                self.bytes_read += len(block)
                 yield block
 
     source = ObservedSource()
@@ -119,7 +122,8 @@ def test_three_hundred_thousand_rows_without_row_materialization(bulk_case):
         source_hook=source, destination_hook=ObservedDestination(),
         sql=bulk_case.query, table=bulk_case.table,
     ).execute()
-    assert source.blocks > 1
+    assert result.rows == 300_000
+    assert result.bytes_written == source.bytes_read > 0
     assert source.outstanding == 0
     assert result.chunks_written == source.blocks
     assert bulk_case.count() == 300_000
@@ -173,3 +177,13 @@ def test_active_transaction_rejected_without_closing_it(postgres_pair):
     finally:
         conn.rollback()
         conn.close()
+
+
+def test_trusted_sql_can_override_copy_options(postgres_pair):
+    source = PostgresBulkHook(postgres_pair[0])
+    # This trusted SQL intentionally escapes the wrapper and comments out its
+    # suffix. CSV quotes the comma; ordinary text COPY would emit a,b unquoted.
+    query = "SELECT 'a,b'::text) TO STDOUT WITH (FORMAT CSV) --"
+    assert b"".join(source.iter_copy_out(query)) == b'"a,b"\n'
+    assert source.bulk_format.representation == "copy-text-v1"
+    assert all(conn.closed for conn in postgres_pair[0].connections)

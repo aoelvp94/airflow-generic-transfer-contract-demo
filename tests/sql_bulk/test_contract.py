@@ -3,8 +3,13 @@ from __future__ import annotations
 import pytest
 
 from generic_transfer.sql_bulk import (
-    BulkCopyOperator, BulkFormat, BulkReadable, BulkWritable, CopyResult,
-    PostgresBulkHook, copy_to,
+    BulkCopyOperator,
+    BulkFormat,
+    BulkReadable,
+    BulkWritable,
+    CopyResult,
+    PostgresBulkHook,
+    copy_to,
 )
 
 FORMAT = BulkFormat("test-db", "raw-v1", "utf-8")
@@ -158,3 +163,29 @@ def test_hook_copy_to_uses_same_contract():
     assert SourceHook(object()).copy_to(
         Destination(), sql="query", table=("schema", "table")
     ) == CopyResult(6, 1)
+
+
+def test_copy_result_keeps_positional_compatibility():
+    assert CopyResult(13, 2).rows is None
+    assert CopyResult(13, 2, 4).rows == 4
+
+
+@pytest.mark.parametrize("has_close", [False, True])
+def test_wrong_connection_type_is_closed_if_possible(has_close):
+    pytest.importorskip("psycopg")
+    closed = []
+
+    class UnsupportedConnection:
+        pass
+
+    conn = UnsupportedConnection()
+    if has_close:
+        conn.close = lambda: closed.append(True)
+
+    class Hook:
+        def get_conn(self):
+            return conn
+
+    with pytest.raises(TypeError, match="psycopg 3 Connection"):
+        next(PostgresBulkHook(Hook()).iter_copy_out("SELECT 1"))
+    assert closed == ([True] if has_close else [])

@@ -27,7 +27,6 @@ microsoft-azure providers. Write-up: [docs/AIP-132-demo.md](docs/AIP-132-demo.md
 copies an S3 prefix to GCS when the emulators are up. `just aip132-e2e`
 runs that Dag through an Airflow 3.4 scheduler and checks the XCom and an
 OpenLineage console event, then tears the stack down.
-[Experimental database bulk copy](docs/aip132-db-to-db-bulk.md): hook stream contracts, PostgreSQL COPY and a generic bulk operator.
 
 ## Quick start
 
@@ -56,6 +55,8 @@ objects; `just bench-scale-quick` is the short loop), `just bench-adbc`,
 unmodified upstream unit tests are `just experiment-gcs-to-gcs`,
 `just experiment-s3-copy`, and `just experiment-azure-copy` (separate venv;
 see `shims/`).
+
+[Experimental database bulk copy](docs/aip132-db-to-db-bulk.md): hook stream contracts, PostgreSQL COPY and a generic bulk operator.
 
 Pinned emulator images (`emulators/docker-compose.yml`):
 

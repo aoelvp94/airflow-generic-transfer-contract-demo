@@ -19,6 +19,7 @@ class BulkFormat:
 class CopyResult:
     bytes_written: int
     chunks_written: int
+    rows: int | None = None
 
 
 @runtime_checkable
@@ -43,6 +44,9 @@ def copy_to(
     table: str | tuple[str, ...],
 ) -> CopyResult:
     """Validate before opening either stream; close the source even on sink failure.
+
+    SQL must be trusted, never user-controlled. The PostgreSQL adapter encloses
+    it verbatim, so it can override COPY options despite matching markers.
 
     A sink must consume the iterator synchronously to exhaustion on success and
     roll back its writes on failure. Source iterators must release resources on

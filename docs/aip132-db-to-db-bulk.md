@@ -43,7 +43,12 @@ def copy_orders_with_operator(source_hook, destination_hook):
 ```
 
 The source SQL is trusted task SQL, composed as the query in `COPY (...) TO
-STDOUT`. It is not a table name or a parameter-binding API. Destination
+STDOUT`. It must never be user-controlled: it is enclosed verbatim and can
+escape the subquery and override COPY options (for example by closing the
+parenthesis and commenting out the wrapper's suffix). Matching format markers
+do not validate the actual output of that SQL. This experiment keeps that
+trusted-SQL boundary rather than adding an incomplete SQL parser; an integration
+test documents the override. It is not a table name or a parameter-binding API. Destination
 identifiers use `psycopg.sql.Identifier`; pass a tuple for schema-qualified
 names. A string containing a dot is one literal identifier. Tables must
 already exist, and source column order and destination types must agree.
@@ -59,7 +64,9 @@ The source yields raw COPY blocks and the destination writes each block
 before pulling the next. There is no row decoding, result-list collection,
 client temporary file or thread/queue producer. Client buffering depends on
 one COPY block (potentially a large row) and the driver's buffers, not total
-row count. `CopyResult` counts bytes and chunks, not rows. On a sink failure,
+row count. `CopyResult` counts bytes and chunks independently, and its optional `rows`
+field reports the destination cursor row count after COPY. Other hooks may
+leave `rows=None`; chunk count must not be interpreted as row count. On a sink failure,
 `copy_to` closes the source iterator; both adapter transactions unwind.
 There is no distributed commit: source completion and destination commit
 are independent. Retrying an append can duplicate rows. This experiment

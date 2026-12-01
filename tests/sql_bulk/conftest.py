@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import logging
 import shutil
 import subprocess
 import uuid
@@ -49,4 +50,10 @@ def postgres_pair():
 
         yield Hook("source"), Hook("destination")
     finally:
-        subprocess.run(command + ["down", "-v", "--remove-orphans"], check=True, timeout=90)
+        cleanup = subprocess.run(
+            command + ["down", "-v", "--remove-orphans"], check=False, timeout=90
+        )
+        if cleanup.returncode:
+            logging.getLogger(__name__).warning(
+                "Postgres cleanup exited with code %s", cleanup.returncode
+            )

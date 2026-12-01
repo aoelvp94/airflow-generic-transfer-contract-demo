@@ -11,8 +11,11 @@ class BulkCopyOperator:
 
     Like GenericRecordTransfer this is a plain Python prototype, not a
     scheduler-integrated BaseOperator. It can be called inside a TaskFlow task.
+    SQL must be trusted, never user-controlled: the PostgreSQL source can
+    accept SQL that overrides COPY options despite matching format markers.
     """
 
+    # Illustrative only: templating requires a future BaseOperator integration.
     template_fields = ("sql", "table")
 
     def __init__(

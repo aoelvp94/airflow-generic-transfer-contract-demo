@@ -19,6 +19,7 @@ class BulkContract:
         result = bulk_case.source.copy_to(
             bulk_case.destination, sql=bulk_case.query, table=bulk_case.table
         )
+        assert result.rows == 0
         assert result.bytes_written == 0
         assert bulk_case.count() == 0
         bulk_case.assert_connections_closed()
@@ -29,6 +30,7 @@ class BulkContract:
             source_hook=bulk_case.source, destination_hook=bulk_case.destination,
             sql=bulk_case.query, table=bulk_case.table,
         ).execute()
+        assert result.rows == 4
         assert result.bytes_written > 0
         assert bulk_case.count() == 4
         bulk_case.assert_equal()
