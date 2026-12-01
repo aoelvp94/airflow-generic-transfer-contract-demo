@@ -18,3 +18,5 @@ RUN pip install --no-cache-dir \
 
 COPY --chown=airflow:root build/aip132 /opt/airflow/aip132_src/aip132
 COPY --chown=airflow:root build/aip132_s3_prefix_to_gcs.py /opt/airflow/dags/aip132_s3_prefix_to_gcs.py
+
+COPY --chown=airflow:root api_healthcheck.py /opt/airflow/api_healthcheck.py

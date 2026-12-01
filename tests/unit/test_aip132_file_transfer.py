@@ -6,6 +6,7 @@ import os
 import uuid
 from datetime import datetime
 from pathlib import Path
+from typing import ClassVar
 
 _ROOT = Path(__file__).resolve().parents[2]
 os.environ.setdefault("AIRFLOW_HOME", str(_ROOT / ".airflow-aip132"))
@@ -20,16 +21,20 @@ pytest.importorskip("airflow.providers.common.io.operators.file_transfer")
 from airflow.providers.common.io.operators.file_transfer import FileTransferOperator
 from airflow.sdk import BaseOperator, DAG, ObjectStoragePath
 
-from aip132.file_transfer import (
-    PrefixFileTransferOperator,
+from aip132 import path_ops
+from aip132.file_transfer import PrefixFileTransferOperator
+from aip132.path_ops import (
     _attach_memory,
     _copy_stream,
     child_path,
     classify_folder_markers,
     collapse_marker_aliases,
     copy_files,
+    copy_path,
     list_destination_names,
+    list_entries,
     list_prefix_once,
+    plan_prefix_copy,
     resolve_storage_path,
 )
 
@@ -118,8 +123,33 @@ def _seed(src: str) -> None:
 
 
 def test_operator_subclasses_file_transfer_and_base_operator():
+    from aip132.file_transfer import FileTransferOperator as DemoFileTransferOperator
+
+    assert PrefixFileTransferOperator is DemoFileTransferOperator
     assert issubclass(PrefixFileTransferOperator, FileTransferOperator)
     assert issubclass(PrefixFileTransferOperator, BaseOperator)
+    assert copy_files is copy_path
+
+
+def test_path_helpers_remain_importable_from_file_transfer():
+    from aip132 import file_transfer as ft
+    from aip132 import path_ops
+
+    for name in (
+        "child_path",
+        "classify_folder_markers",
+        "copy_files",
+        "copy_object",
+        "copy_path",
+        "copy_prefix",
+        "copy_single_file",
+        "list_entries",
+        "list_prefix_once",
+        "plan_prefix_copy",
+        "resolve_storage_path",
+        "stream_copy",
+    ):
+        assert getattr(ft, name) is getattr(path_ops, name)
 
 
 def test_classify_folder_markers_uses_the_listing_only():
@@ -145,8 +175,9 @@ def test_classify_folder_markers_uses_the_listing_only():
 def test_collapse_marker_aliases_keeps_one_object_key():
     """A withdirs directory and the zero-byte object are one marker.
 
-    The object name is the one that ends with ``/``. A directory row alone
-    (adlfs drops the slash) gets that slash back. A real file is unchanged.
+    The object name is the one that ends with ``/``. A lone directory row
+    is an implicit prefix, not an object, and is dropped. A file-typed
+    marker is unchanged.
     """
     both = collapse_marker_aliases(
         [
@@ -159,11 +190,42 @@ def test_collapse_marker_aliases_keeps_one_object_key():
     azure = collapse_marker_aliases(
         [{"name": "pre/nested", "size": 0, "type": "directory", "is_marker": True}]
     )
-    assert azure[0]["name"] == "pre/nested/"
+    assert azure == []
     empty = collapse_marker_aliases(
         [{"name": "pre/hold", "size": 0, "type": "file", "is_marker": True}]
     )
     assert empty[0]["name"] == "pre/hold"
+
+
+def test_collapse_marker_aliases_drops_implicit_directory_rows():
+    """find(withdirs=True) invents directory rows for prefixes that have no object.
+
+    Those rows are not marker objects. A real slashed object listed next to
+    its directory alias is still kept. A file-typed marker (adlfs often
+    strips the slash) is kept as a file.
+    """
+    implicit = collapse_marker_aliases(
+        [
+            {"name": "pre/a.txt", "size": 5, "type": "file", "is_marker": False},
+            {"name": "pre/sub", "size": 0, "type": "directory", "is_marker": True},
+            {"name": "pre/sub/b.txt", "size": 4, "type": "file", "is_marker": False},
+        ]
+    )
+    names = [row["name"] for row in implicit]
+    assert names == ["pre/a.txt", "pre/sub/b.txt"]
+
+    both = collapse_marker_aliases(
+        [
+            {"name": "pre/nested", "size": 0, "type": "directory", "is_marker": True},
+            {"name": "pre/nested/", "size": 0, "type": "file", "is_marker": True},
+        ]
+    )
+    assert [row["name"] for row in both] == ["pre/nested/"]
+
+    file_marker = collapse_marker_aliases(
+        [{"name": "pre/hold", "size": 0, "type": "file", "is_marker": True}]
+    )
+    assert file_marker[0]["name"] == "pre/hold"
 
 
 def test_list_prefix_once_does_not_stat_each_key():
@@ -206,6 +268,125 @@ def test_list_prefix_once_does_not_stat_each_key():
     assert "bucket/pre/nested" in markers
     assert "bucket/pre/empty.txt" in files
     assert "bucket/pre/a.txt" in files
+
+
+@pytest.mark.parametrize(
+    ("protocol", "expected"),
+    [("s3", False), ("gs", False), ("abfs", False), ("file", True), ("memory", True)],
+)
+def test_object_stores_are_listed_without_withdirs(protocol, expected):
+    """withdirs=True invents directory rows that adlfs makes identical to markers."""
+
+    class _FS:
+        def __init__(self) -> None:
+            self.kwargs: list[dict] = []
+
+        def find(self, prefix, detail=True, **kwargs):
+            self.kwargs.append(kwargs)
+            return {}
+
+    class _Path:
+        path = "bucket/pre"
+
+    path = _Path()
+    path.fs = _FS()
+    path.protocol = protocol
+    list_entries(path)  # type: ignore[arg-type]
+    list_destination_names(path)  # type: ignore[arg-type]
+    assert [kw.get("withdirs", False) for kw in path.fs.kwargs] == [expected, expected]
+
+
+def test_azure_marker_listed_without_slash_keeps_its_slash(monkeypatch):
+    """adlfs lists the marker blob ``nested/`` as ``nested`` (type file, size 0)."""
+    import fsspec
+    from airflow.sdk.io import attach
+
+    attach(protocol="abfs", conn_id="unit_abfs_marker", fs=fsspec.filesystem("memory"))
+    src = ObjectStoragePath("abfs://ctr/pre/", conn_id="unit_abfs_marker")
+    dst = ObjectStoragePath("abfs://ctr/out/", conn_id="unit_abfs_marker")
+    assert src.protocol == "abfs"
+    rows = [
+        {"name": "ctr/pre/a.txt", "size": 1, "type": "file"},
+        {"name": "ctr/pre/nested", "size": 0, "type": "file"},
+        {"name": "ctr/pre/nested/b.txt", "size": 1, "type": "file"},
+    ]
+    monkeypatch.setattr(path_ops, "_fs_prefix", lambda fs, path: str(path).rstrip("/"))
+    monkeypatch.setattr(path_ops, "list_entries", lambda path: classify_folder_markers(rows))
+    copied = plan_prefix_copy(src, dst, folder_markers="copy")
+    markers = [item.relative for item in copied if item.is_marker]
+    assert markers == ["nested/"]
+    assert sorted(item.relative for item in copied if not item.is_marker) == ["a.txt", "nested/b.txt"]
+    assert not [item for item in plan_prefix_copy(src, dst, folder_markers="skip") if item.is_marker]
+
+
+def test_failed_local_same_store_overwrite_keeps_previous_file(store, monkeypatch):
+    """file and memory truncate on open, so the copy goes through a temp sibling."""
+    _backend, src, dst = store
+    _write(src, "a.txt", b"new-and-longer")
+    _write(dst, "a.txt", b"previous")
+
+    def fail_copy(self, dest, recursive=False, **kwargs):
+        with dest.open("wb") as target:
+            target.write(b"partial")
+        raise RuntimeError("simulated mid-copy failure")
+
+    monkeypatch.setattr(ObjectStoragePath, "copy", fail_copy)
+    with pytest.raises(RuntimeError, match="simulated mid-copy failure"):
+        copy_path(src, dst, overwrite=True)
+    monkeypatch.undo()
+    assert _read(dst, "a.txt") == b"previous"
+    names = [Path(name).name for name in _root(dst).fs.find(_root(dst).path)]
+    assert not [name for name in names if name.endswith(".part")], names
+    assert copy_path(src, dst, overwrite=True) == [ObjectStoragePath(f"{dst}a.txt").key]
+    assert _read(dst, "a.txt") == b"new-and-longer"
+
+
+def _recording_fs():
+    import fsspec
+
+    class _Recording(type(fsspec.filesystem("memory"))):
+        removed: ClassVar[list[str]] = []
+
+        def rm_file(self, path):
+            type(self).removed.append(path)
+
+    _Recording.removed = []
+    return _Recording(skip_instance_cache=True)
+
+
+def test_cleanup_never_uses_the_bucketless_key():
+    """``dst.key`` (``raw/a.txt``) would be read as bucket ``raw`` by s3fs."""
+    from airflow.sdk.io import attach
+
+    fs = _recording_fs()
+    conn_id = f"unit_rm_bucket_{uuid.uuid4().hex}"
+    attach(protocol="s3", conn_id=conn_id, fs=fs)
+    dst = ObjectStoragePath("s3://archive/raw/a.txt", conn_id=conn_id)
+    path_ops._remove_path(dst)
+    assert type(fs).removed == [dst.path]
+    assert "raw/a.txt" not in type(fs).removed
+
+
+@pytest.mark.parametrize("dst_existed", [True, None])
+def test_failed_object_store_copy_keeps_an_existing_key(monkeypatch, dst_existed):
+    from airflow.sdk.io import attach
+
+    fs = _recording_fs()
+    conn_id = f"unit_keep_key_{uuid.uuid4().hex}"
+    attach(protocol="s3", conn_id=conn_id, fs=fs)
+    src = ObjectStoragePath("s3://b/in/a.txt", conn_id=conn_id)
+    dst = ObjectStoragePath("s3://b/out/a.txt", conn_id=conn_id)
+
+    def fail_copy(self, dest, recursive=False, **kwargs):
+        raise RuntimeError("copy failed")
+
+    monkeypatch.setattr(ObjectStoragePath, "copy", fail_copy)
+    with pytest.raises(RuntimeError):
+        path_ops.copy_object(src, dst, dst_existed=dst_existed)
+    assert type(fs).removed == []
+    with pytest.raises(RuntimeError):
+        path_ops.copy_object(src, dst, dst_existed=False)
+    assert type(fs).removed == [dst.path]
 
 
 def test_destination_listing_does_not_stat_each_key():
@@ -254,7 +435,7 @@ def test_folder_markers_copy_keeps_real_marker_keys(store, monkeypatch):
     they stay out of the returned keys. A zero-byte key that the listing
     classified as a marker is copied as-is (no extra slash added).
     """
-    from aip132 import file_transfer as ft
+    from aip132 import path_ops
 
     _backend, src, dst = store
     dst_skip = dst[:-1] + "-skip/"
@@ -263,8 +444,8 @@ def test_folder_markers_copy_keeps_real_marker_keys(store, monkeypatch):
     _mkdir(src, "nested")
     _write(src, "a.txt", b"alpha")
     _write(src, "nested/b.txt", b"beta")
-    prefix = ft._fs_prefix(_root(src).fs, _root(src).path)
-    real_list = ft.list_prefix_once
+    prefix = path_ops._fs_prefix(_root(src).fs, _root(src).path)
+    real_list = path_ops.list_entries
 
     def _listing(path, _real=real_list, _prefix=prefix):
         rows = _real(path)
@@ -274,7 +455,7 @@ def test_folder_markers_copy_keeps_real_marker_keys(store, monkeypatch):
         )
         return rows
 
-    monkeypatch.setattr(ft, "list_prefix_once", _listing)
+    monkeypatch.setattr(path_ops, "list_entries", _listing)
     copied = _execute(
         PrefixFileTransferOperator,
         src,
@@ -402,22 +583,32 @@ def test_flatten_versus_keep_structure(store):
     assert _read(dst_keep, "nested/b.txt") == b"beta"
 
 
-def test_flatten_collision_skips_later_key_when_overwrite_is_false(store):
+def test_flatten_collision_raises_before_copying(store):
     _backend, src, dst = store
     _mkdir(src, "left")
     _mkdir(src, "right")
     _write(src, "left/a.txt", b"left")
     _write(src, "right/a.txt", b"right")
-    copied = _execute(
-        PrefixFileTransferOperator,
-        src,
-        dst,
-        overwrite=False,
-        keep_structure=False,
-    )
-    assert _rels(dst, copied) == ["a.txt"]
-    # Source keys sort left/ before right/, so the first write wins.
-    assert _read(dst, "a.txt") == b"left"
+    with pytest.raises(ValueError, match="same destination"):
+        _execute(
+            PrefixFileTransferOperator,
+            src,
+            dst,
+            overwrite=False,
+            keep_structure=False,
+        )
+    with pytest.raises(Exception):
+        _read(dst, "a.txt")
+    with pytest.raises(ValueError, match="same destination"):
+        _execute(
+            PrefixFileTransferOperator,
+            src,
+            dst,
+            overwrite=True,
+            keep_structure=False,
+        )
+    with pytest.raises(Exception):
+        _read(dst, "a.txt")
 
 
 def test_single_file_matches_upstream(store):
