@@ -56,6 +56,8 @@ unmodified upstream unit tests are `just experiment-gcs-to-gcs`,
 `just experiment-s3-copy`, and `just experiment-azure-copy` (separate venv;
 see `shims/`).
 
+[Experimental database bulk copy](docs/aip132-db-to-db-bulk.md): hook stream contracts, PostgreSQL COPY and a generic bulk operator.
+
 Pinned emulator images (`emulators/docker-compose.yml`):
 
 | Service | Image |
