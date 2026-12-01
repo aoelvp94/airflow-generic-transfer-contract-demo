@@ -86,6 +86,58 @@ The recipe triggers that Dag, reads the task XCom from the Airflow 3 REST
 API, and reads the OpenLineage console transport from the task log and the
 scheduler log. It then stops the Airflow stack and the emulators.
 
+### Execution API readiness on Docker Desktop
+
+The public `/api/v2/monitor/health` endpoint can answer before the mounted
+execution API has initialized. Cadwyn generates its versioned routes and
+Pydantic schemas synchronously on the first execution request, blocking the
+API event loop. On a busy Mac this delayed the task's first PATCH and host
+Dag-run polling before the operator executed. More workers each have their
+own cold initialization; increasing task timeouts only moves the deadline.
+
+The API container health check now probes public health, then the unregistered
+`/execution/` root. Its expected 404 proves the mounted app completed route
+generation without triggering a task or requiring credentials. The scheduler's
+existing `service_healthy` dependency gates startup on this check. The probe
+allows 120 seconds for cold initialization (130 seconds for the whole Docker
+health check); task execution keeps the original timeout and one API worker.
+This readiness probe assumes the pinned Airflow 3.4.0 execution root remains
+unregistered. Recheck that response when upgrading Airflow.
+
+Docker Desktop memory pressure amplified the stall on this 24 GiB Mac.
+Increasing its VM from 8 GiB to 14 GiB reduced pressure, but an execution-API
+stall still failed a full run afterward. The readiness check addresses the
+cold request path. The VM memory setting is local and is not set by Compose.
+
+Before each rerun, preserve `aip132/docker/e2e-compose.log`, which cleanup
+replaces. If S3Mock misses startup readiness, start the emulators manually
+and wait for all three before invoking the recipe:
+
+```bash
+mkdir -p /tmp/aip132-evidence
+cp aip132/docker/e2e-compose.log /tmp/aip132-evidence/compose-before-$(date +%Y%m%d-%H%M%S).log
+docker compose -f emulators/docker-compose.yml up -d
+./emulators/emulators.sh wait  # repeat until all three are ready
+just aip132-e2e
+```
+
+While a stall is live, capture Postgres activity and blocking PIDs **first**,
+then Docker CPU/memory statistics and VM pressure, before cleanup:
+
+```bash
+docker compose -f aip132/docker/docker-compose.yml exec -T postgres \
+  psql -U airflow -x -c "SELECT pid, state, wait_event_type, wait_event, pg_blocking_pids(pid), now()-query_start AS age, query FROM pg_stat_activity WHERE datname='airflow';"
+docker stats --no-stream
+docker compose -f aip132/docker/docker-compose.yml exec -T airflow-apiserver \
+  sh -c 'cat /proc/pressure/memory; cat /proc/pressure/io; head -8 /proc/meminfo; grep -E "pswp|pgmajfault" /proc/vmstat'
+```
+
+Empty blocking-PID arrays alone do not establish a resource problem; inspect
+the pressure counters too. Capture API worker stacks if these do not explain
+the stall. External Python stack dumps may require temporary container ptrace
+permissions; those permissions are not part of the demo configuration.
+See [the investigation evidence](AIP-132-api-stall-evidence.md).
+
 `gcsfs` 2026.10 and later defaults to a gRPC client. The emulator demo
 attaches `gcsfs.core.GCSFileSystem`, the HTTP client fake-gcs-server answers,
 through `airflow.sdk.io.attach`. That is the same hook `ObjectStoragePath`

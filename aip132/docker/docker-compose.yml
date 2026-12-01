@@ -93,9 +93,11 @@ services:
     ports:
       - "18080:18080"
     healthcheck:
-      test: ["CMD", "curl", "--fail", "http://127.0.0.1:18080/api/v2/monitor/health"]
+      # The public health endpoint does not initialize the mounted Cadwyn app.
+      # Warm it before service_healthy releases the scheduler's first task.
+      test: ["CMD", "python", "/opt/airflow/api_healthcheck.py"]
       interval: 10s
-      timeout: 10s
+      timeout: 130s
       retries: 18
       start_period: 60s
     restart: "no"
