@@ -312,6 +312,31 @@ def _layout_relative(relative: str, *, keep_structure: bool, marker: bool) -> st
     return _basename(relative)
 
 
+# Protocols that name the same storage under another scheme.
+_SAME_STORAGE = {"gcs": "gs", "s3a": "s3", "abfss": "abfs", "": "file", "local": "file"}
+
+
+def _nested_destination(src: ObjectStoragePath, dst: ObjectStoragePath) -> str | None:
+    """Key of ``dst`` relative to ``src`` when ``dst`` lies inside ``src``, else ``None``.
+
+    The connection is not compared: two connections can reach the same bucket.
+    Raises ``ValueError`` when ``src`` and ``dst`` are the same prefix.
+    """
+    src_protocol = src.protocol or "file"
+    dst_protocol = dst.protocol or "file"
+    if _SAME_STORAGE.get(src_protocol, src_protocol) != _SAME_STORAGE.get(dst_protocol, dst_protocol):
+        return None
+    src_prefix = _fs_prefix(src.fs, src.path).lstrip("/")
+    dst_prefix = _fs_prefix(dst.fs, dst.path).lstrip("/")
+    if src_prefix == dst_prefix:
+        raise ValueError(f"Source and destination are the same prefix: {src}")
+    if not src_prefix:
+        return dst_prefix
+    if dst_prefix.startswith(src_prefix + "/"):
+        return dst_prefix[len(src_prefix) + 1 :]
+    return None
+
+
 def plan_prefix_copy(
     src: ObjectStoragePath,
     dst: ObjectStoragePath,
@@ -320,15 +345,29 @@ def plan_prefix_copy(
     keep_structure: bool = True,
     folder_markers: str = _MARKER_SKIP,
 ) -> list[PlannedCopy]:
-    """Select objects under ``src``. Does not copy and does not stat each key."""
+    """Select objects under ``src``. Does not copy and does not stat each key.
+
+    A ``src`` that does not exist raises ``FileNotFoundError``; one that exists
+    and is empty gives an empty plan. When ``dst`` lies inside ``src`` on the
+    same storage (``data/`` to ``data/backup/``), keys under ``dst`` are left
+    out, so a re-run does not copy the earlier copy again.
+    """
     if folder_markers not in _MARKER_POLICIES:
         raise ValueError(f"folder_markers must be 'skip' or 'copy', got {folder_markers!r}")
     prefix = _fs_prefix(src.fs, src.path)
     protocol = src.protocol or "file"
+    nested = _nested_destination(src, dst)
+    listed = list_prefix_once(src)
+    # One ``exists`` call, only for an empty listing: a typo in ``src`` must not
+    # look like an empty folder and report success.
+    if not listed and not src.fs.exists(prefix):
+        raise FileNotFoundError(f"Source prefix {src} does not exist")
     planned: list[PlannedCopy] = []
-    for entry in collapse_marker_aliases(list_prefix_once(src)):
+    for entry in collapse_marker_aliases(listed):
         rel = relative_key(str(entry["name"]), prefix)
         if not rel:
+            continue
+        if nested is not None and rel.lstrip("/").startswith(nested + "/"):
             continue
         if not _glob_match(rel, match_glob):
             continue
@@ -496,7 +535,9 @@ def copy_files(
         raise ValueError(f"folder_markers must be 'skip' or 'copy', got {folder_markers!r}")
     src_path = resolve_storage_path(src, source_conn_id)
     dst_path = resolve_storage_path(dst, dest_conn_id)
-    if not _is_prefix(src_path):
+    # ``ObjectStoragePath`` drops the trailing slash, so read it from the string.
+    named_prefix = isinstance(src, str) and src.endswith("/")
+    if not named_prefix and not _is_prefix(src_path):
         copy_single_file(src_path, dst_path, overwrite=overwrite)
         if lineage is not None:
             lineage.append((src_path, dst_path))

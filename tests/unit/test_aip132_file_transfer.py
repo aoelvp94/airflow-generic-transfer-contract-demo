@@ -386,6 +386,38 @@ def test_overwrite_false_skips_existing_keys(store):
     assert _read(dst, "a.txt") == b"changed"
 
 
+def test_missing_source_prefix_raises(store):
+    _backend, src, dst = store
+    missing = src + "does-not-exist/"
+    with pytest.raises(FileNotFoundError, match="does not exist"):
+        _execute(PrefixFileTransferOperator, missing, dst)
+
+
+def test_empty_source_folder_copies_nothing(tmp_path: Path):
+    src = tmp_path / "empty"
+    src.mkdir()
+    assert copy_files(_prefix_uri(src), _prefix_uri(tmp_path / "out")) == []
+
+
+def test_destination_inside_source_is_not_copied_again(store):
+    _backend, src, _dst = store
+    _write(src, "x.txt", b"x")
+    _write(src, "sub/y.txt", b"y")
+    backup = src + "backup/"
+    for _ in range(3):
+        copied = _execute(PrefixFileTransferOperator, src, backup, overwrite=True)
+        assert _rels(backup, copied) == ["sub/y.txt", "x.txt"]
+    assert _read(src, "backup/x.txt") == b"x"
+    assert not child_path(_root(src), "backup/backup/x.txt").exists()
+
+
+def test_same_source_and_destination_raises(store):
+    _backend, src, _dst = store
+    _write(src, "x.txt", b"x")
+    with pytest.raises(ValueError, match="same prefix"):
+        _execute(PrefixFileTransferOperator, src, src)
+
+
 def test_flatten_versus_keep_structure(store):
     _backend, src, dst_keep = store
     dst_flat = dst_keep[:-1] + "-flat/"
