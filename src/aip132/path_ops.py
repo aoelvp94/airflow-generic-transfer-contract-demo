@@ -254,7 +254,8 @@ def relative_key(name: str, prefix: str) -> str:
 def list_entries(src: ObjectStoragePath) -> list[dict[str, Any]]:
     """List ``src`` with one ``find`` and classify folder markers.
 
-    Missing prefixes return an empty list. ``info`` is not called.
+    A missing prefix returns an empty list here; :func:`plan_prefix_copy`
+    raises for it. ``info`` is not called.
     ``collapse_marker_aliases`` is left to :func:`plan_prefix_copy` so a caller
     can still see both rows a backend double-listed.
     """
@@ -343,6 +344,31 @@ def _layout_relative(relative: str, *, keep_structure: bool, marker: bool) -> st
     return _basename(relative)
 
 
+# Protocols that name the same storage under another scheme.
+_SAME_STORAGE = {"gcs": "gs", "s3a": "s3", "abfss": "abfs", "az": "abfs", "": "file", "local": "file"}
+
+
+def _nested_destination(src: ObjectStoragePath, dst: ObjectStoragePath) -> str | None:
+    """Key of ``dst`` relative to ``src`` when ``dst`` lies inside ``src``, else ``None``.
+
+    The connection is not compared: two connections can reach the same bucket.
+    Raises ``ValueError`` when ``src`` and ``dst`` are the same prefix.
+    """
+    src_protocol = src.protocol or "file"
+    dst_protocol = dst.protocol or "file"
+    if _SAME_STORAGE.get(src_protocol, src_protocol) != _SAME_STORAGE.get(dst_protocol, dst_protocol):
+        return None
+    src_prefix = _fs_prefix(src.fs, src.path).lstrip("/")
+    dst_prefix = _fs_prefix(dst.fs, dst.path).lstrip("/")
+    if src_prefix == dst_prefix:
+        raise ValueError(f"Source and destination are the same prefix: {src}")
+    if not src_prefix:
+        return dst_prefix
+    if dst_prefix.startswith(src_prefix + "/"):
+        return dst_prefix[len(src_prefix) + 1 :]
+    return None
+
+
 def plan_prefix_copy(
     src: ObjectStoragePath,
     dst: ObjectStoragePath,
@@ -351,13 +377,25 @@ def plan_prefix_copy(
     keep_structure: bool = True,
     folder_markers: str = _MARKER_SKIP,
 ) -> list[PlannedCopy]:
-    """Select objects under ``src``. Does not copy and does not stat each key."""
+    """Select objects under ``src``. Does not copy and does not stat each key.
+
+    A ``src`` that does not exist raises ``FileNotFoundError``; one that exists
+    and is empty gives an empty plan. When ``dst`` lies inside ``src`` on the
+    same storage (``data/`` to ``data/backup/``), keys under ``dst`` are left
+    out, so a re-run does not copy the earlier copy again.
+    """
     if folder_markers not in FOLDER_MARKER_POLICIES:
         raise ValueError(f"folder_markers must be 'skip' or 'copy', got {folder_markers!r}")
     prefix = _fs_prefix(src.fs, src.path)
     protocol = src.protocol or "file"
+    nested = _nested_destination(src, dst)
+    listed = list_entries(src)
+    # One ``exists`` call, only for an empty listing: a typo in ``src`` must not
+    # look like an empty folder and report success.
+    if not listed and not src.fs.exists(prefix):
+        raise FileNotFoundError(f"Source prefix {src} does not exist")
     planned: list[PlannedCopy] = []
-    for entry in collapse_marker_aliases(list_entries(src)):
+    for entry in collapse_marker_aliases(listed):
         rel = relative_key(str(entry["name"]), prefix)
         if not rel:
             continue
@@ -370,6 +408,8 @@ def plan_prefix_copy(
         ):
             # adlfs listed the marker blob ``rel/`` without its slash.
             rel += "/"
+        if nested is not None and rel.lstrip("/").startswith(nested + "/"):
+            continue
         if not _glob_match(rel, match_glob):
             continue
         if is_marker and folder_markers == _MARKER_SKIP:
@@ -618,8 +658,8 @@ def _is_prefix(src: ObjectStoragePath, *, original: str | ObjectStoragePath | No
     one stat per key. An object-store key that is neither a directory nor
     written with a trailing slash is a single file.
 
-    A prefix that does not exist is still a prefix: the listing is empty
-    and the copy returns an empty list rather than raising.
+    A prefix that does not exist is still a prefix, so the plan raises
+    ``FileNotFoundError`` for it instead of copying it as a single file.
     """
     if original is not None and _source_uri_is_prefix(original):
         return True
@@ -780,7 +820,7 @@ def copy_path(
     A prefix follows :func:`copy_prefix` and returns the destination keys that
     were copied, sorted. A source string that ends with ``/`` is always a
     prefix, even when the path does not exist or ``ObjectStoragePath``
-    later drops the slash; a missing prefix returns an empty list. Strings
+    later drops the slash; a missing prefix raises ``FileNotFoundError``. Strings
     are resolved with the connection ids. ``memory://`` is attached on first
     use. When ``AIP132_ATTACH_EMULATORS`` is ``1``, the local object-store
     emulators are attached before resolve.

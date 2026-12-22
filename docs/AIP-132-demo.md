@@ -86,6 +86,58 @@ The recipe triggers that Dag, reads the task XCom from the Airflow 3 REST
 API, and reads the OpenLineage console transport from the task log and the
 scheduler log. It then stops the Airflow stack and the emulators.
 
+### Execution API readiness on Docker Desktop
+
+The public `/api/v2/monitor/health` endpoint can answer before the mounted
+execution API has initialized. Cadwyn generates its versioned routes and
+Pydantic schemas synchronously on the first execution request, blocking the
+API event loop. On a busy Mac this delayed the task's first PATCH and host
+Dag-run polling before the operator executed. More workers each have their
+own cold initialization; increasing task timeouts only moves the deadline.
+
+The API container health check now probes public health, then the unregistered
+`/execution/` root. Its expected 404 proves the mounted app completed route
+generation without triggering a task or requiring credentials. The scheduler's
+existing `service_healthy` dependency gates startup on this check. The probe
+allows 120 seconds for cold initialization (130 seconds for the whole Docker
+health check); task execution keeps the original timeout and one API worker.
+This readiness probe assumes the pinned Airflow 3.4.0 execution root remains
+unregistered. Recheck that response when upgrading Airflow.
+
+Docker Desktop memory pressure amplified the stall on this 24 GiB Mac.
+Increasing its VM from 8 GiB to 14 GiB reduced pressure, but an execution-API
+stall still failed a full run afterward. The readiness check addresses the
+cold request path. The VM memory setting is local and is not set by Compose.
+
+Before each rerun, preserve `aip132/docker/e2e-compose.log`, which cleanup
+replaces. If S3Mock misses startup readiness, start the emulators manually
+and wait for all three before invoking the recipe:
+
+```bash
+mkdir -p /tmp/aip132-evidence
+cp aip132/docker/e2e-compose.log /tmp/aip132-evidence/compose-before-$(date +%Y%m%d-%H%M%S).log
+docker compose -f emulators/docker-compose.yml up -d
+./emulators/emulators.sh wait  # repeat until all three are ready
+just aip132-e2e
+```
+
+While a stall is live, capture Postgres activity and blocking PIDs **first**,
+then Docker CPU/memory statistics and VM pressure, before cleanup:
+
+```bash
+docker compose -f aip132/docker/docker-compose.yml exec -T postgres \
+  psql -U airflow -x -c "SELECT pid, state, wait_event_type, wait_event, pg_blocking_pids(pid), now()-query_start AS age, query FROM pg_stat_activity WHERE datname='airflow';"
+docker stats --no-stream
+docker compose -f aip132/docker/docker-compose.yml exec -T airflow-apiserver \
+  sh -c 'cat /proc/pressure/memory; cat /proc/pressure/io; head -8 /proc/meminfo; grep -E "pswp|pgmajfault" /proc/vmstat'
+```
+
+Empty blocking-PID arrays alone do not establish a resource problem; inspect
+the pressure counters too. Capture API worker stacks if these do not explain
+the stall. External Python stack dumps may require temporary container ptrace
+permissions; those permissions are not part of the demo configuration.
+See [the investigation evidence](AIP-132-api-stall-evidence.md).
+
 `gcsfs` 2026.10 and later defaults to a gRPC client. The emulator demo
 attaches `gcsfs.core.GCSFileSystem`, the HTTP client fake-gcs-server answers,
 through `airflow.sdk.io.attach`. That is the same hook `ObjectStoragePath`
@@ -114,6 +166,7 @@ skipped are not in the list.
 | Item | In this demo | Still open |
 |---|---|---|
 | Prefix and glob | A trailing slash or a directory is listed with one `find(detail=True)`: object stores without `withdirs`, so only real objects are listed; `file` and `memory` with `withdirs=True`, and their directories are dropped by the plan. `match_glob` filters that listing. | A prefix that is not a directory and has no trailing slash is still a single key. `fnmatch` is not a `**` glob. |
+| Missing source, nested destination | A `src` string ending in `/` is a prefix even when nothing is listed under it. A prefix that does not exist raises `FileNotFoundError`, so a typo in `src` does not report an empty, successful copy; an empty folder that exists copies nothing. When `dst` lies inside `src` on the same storage (`data/` to `data/backup/`), keys under `dst` are left out of the plan, so a re-run does not copy the earlier copy again. `src` and `dst` cannot be the same prefix. Unit tests cover both on `file://` and `memory://`, integration tests on `s3`, `gs`, and `abfs`. | The connection id is not compared, so two connections to the same bucket count as one storage. |
 | Overwrite versus skip | Prefix `overwrite=False` compares planned destination paths to one destination listing and leaves existing keys unchanged. `True` replaces them. A flatten collision (`keep_structure=False`, two source keys with the same basename) raises `ValueError` listing the clashing destination keys before anything is copied. A failed prefix copy leaves each destination key as it was before the call, in both modes. On object stores the write commits only after the last chunk; on error it is discarded (s3fs aborts the multipart upload, gcsfs cancels the resumable upload, adlfs never commits the block list), so neither a truncated object nor a delete replaces the previous one. `file` and `memory` truncate on open, so the copy goes to a hidden temp sibling (`.<name>.aip132-<hex>.part`) and is renamed onto the key once complete. A key the destination listing did not name is removed if a failed same-store copy left one; a key it did name is never deleted. Both modes take one destination listing for this. | Single-file `overwrite=False` still raises, matching upstream. A single file uses the same failure-safe writer as a prefix. As upstream, the `overwrite=False` check looks at `dst` itself, so a directory `dst` does not protect `dst/<name>`. |
 | Folder-marker rule | Markers are classified from that one listing: directory rows, names ending in `/`, and empty (or unknown-size) names that have a listed child. A zero-byte file with no children is copied. The classifier does not call `info`. `find(withdirs=True)` also reports a synthetic directory next to the zero-byte marker object (`nested` and `nested/`). `folder_markers=copy` writes the object key once. Object stores are listed without `withdirs`, because `withdirs=True` adds a `type=directory` row for every prefix, and on adlfs that row is identical to the row for a real marker blob. Without it, S3 and GCS list the marker as `nested/`, and adlfs lists it as `nested` (`type=file`, size 0, slash stripped); the slash is put back for `abfs`/`az`. adlfs also lists a zero-byte blob `nested` that has children exactly that way, so on Azure such a blob is treated as the marker `nested/`. Implicit prefixes are never listed, so they are never copied. The write uses `fs.pipe`, because `s3fs.open` drops a trailing slash. Unit tests cover `file://` / `memory://` (a listed marker key is copied; a directory entry is not). Integration tests cover every S3, GCS, and Azure emulator pair, next to `skip`, and the returned key matches the native destination key, slash included. | `file://` and `memory://` directories are not objects, so they are skipped even when the policy is `copy`. Opening a cross-store object can still stat inside fsspec. |
 | Report what was copied | Prefix `execute` returns the destination keys. The S3→GCS demo prints them and checks the destination listing. `just aip132-e2e` triggers the example Dag on a real scheduler and reads the same list from the REST API. | Single-file `execute` returns `None`, matching upstream, so that XCom is null. |
