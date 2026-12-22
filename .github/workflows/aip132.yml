@@ -1,0 +1,94 @@
+# AIP-132 checks on GitHub-hosted Linux runners: unit, integration against
+# the object-store emulators, and the scheduler end-to-end run. The three
+# jobs are independent and run in parallel.
+name: aip132
+
+on:
+  push:
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: aip132-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  PYTHONUNBUFFERED: "1"
+  AIRFLOW__CORE__LOAD_EXAMPLES: "False"
+  AIRFLOW__CORE__UNIT_TEST_MODE: "True"
+
+jobs:
+  unit:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v7
+      - uses: astral-sh/setup-uv@v10.4.2
+      - uses: taiki-e/install-action@v2
+        with:
+          tool: just
+      - name: just aip132-test
+        run: just aip132-test
+
+  integration:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v7
+      - uses: astral-sh/setup-uv@v10.4.2
+      - uses: taiki-e/install-action@v2
+        with:
+          tool: just
+      - name: Install the aip132 venv
+        run: |
+          uv venv .venv-aip132 --python 3.12
+          uv pip install --python .venv-aip132/bin/python -e '.[dev,aip132]' \
+            --constraint 'https://raw.githubusercontent.com/apache/airflow/constraints-3.4.0/constraints-3.12.txt'
+      - name: Start the emulators
+        # S3Mock can take longer than emulators.sh's own wait on a cold runner.
+        run: |
+          for attempt in 1 2 3 4 5 6; do
+            ./emulators/emulators.sh up && exit 0
+            sleep 10
+          done
+          exit 1
+      - name: Integration tests (fail on a skip)
+        run: |
+          AIRFLOW_HOME=$PWD/.airflow-aip132 .venv-aip132/bin/python -m pytest -v -rs \
+            -m 'integration and aip132' tests/integration | tee integration.log
+          if grep -q ' SKIPPED' integration.log; then
+            echo "::error::integration tests were skipped; the emulators were not reachable"
+            exit 1
+          fi
+      - name: Stop the emulators
+        if: always()
+        run: ./emulators/emulators.sh down
+
+  e2e:
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v7
+      - uses: astral-sh/setup-uv@v10.4.2
+      - uses: taiki-e/install-action@v2
+        with:
+          tool: just
+      - name: Start the emulators
+        run: |
+          for attempt in 1 2 3 4 5 6; do
+            ./emulators/emulators.sh up && exit 0
+            sleep 10
+          done
+          exit 1
+      - name: just aip132-e2e
+        run: just aip132-e2e
+      - name: Upload the compose log
+        if: always()
+        uses: actions/upload-artifact@v7
+        with:
+          name: aip132-e2e-compose-log
+          path: aip132/docker/e2e-compose.log
+          if-no-files-found: warn

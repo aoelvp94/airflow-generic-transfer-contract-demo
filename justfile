@@ -355,6 +355,15 @@ aip132-e2e:
     cp -a src/aip132 aip132/docker/build/aip132
     find aip132/docker/build -type d -name __pycache__ -print0 | xargs -0 -r rm -rf
     cp examples/aip132_s3_prefix_to_gcs.py aip132/docker/build/aip132_s3_prefix_to_gcs.py
+    # The base image is the only step that needs Docker Hub and PyPI. Build it
+    # when it is missing or Dockerfile.base changed; otherwise reuse it.
+    BASE=aip132-airflow-base:3.4.0
+    base_sha=$(shasum -a 256 aip132/docker/Dockerfile.base | cut -d' ' -f1)
+    have_sha=$(docker image inspect "$BASE" --format '{{ "{{" }} index .Config.Labels "aip132.base.sha256" {{ "}}" }}' 2>/dev/null || true)
+    if [[ "$have_sha" != "$base_sha" ]]; then
+        echo "building $BASE (Dockerfile.base changed or image missing)"
+        docker build -f aip132/docker/Dockerfile.base --label "aip132.base.sha256=$base_sha" -t "$BASE" aip132/docker
+    fi
     "${COMPOSE[@]}" up -d --build
     echo "waiting for the Airflow API and scheduler"
     api_ok=0
