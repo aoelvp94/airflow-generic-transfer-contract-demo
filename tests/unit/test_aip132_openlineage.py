@@ -295,3 +295,49 @@ def test_in_process_lineage_cache_is_scoped_by_run_and_map_index(tmp_path: Path)
     assert not any(name.endswith("b.txt") for _ns, name in outputs0)
     assert any(name.endswith("b.txt") for _ns, name in outputs1)
     assert not any(name.endswith("a.txt") for _ns, name in outputs1)
+
+
+def test_output_name_is_not_matched_by_suffix(tmp_path: Path):
+    """A recorded name that only shares a suffix must not rename the output."""
+    from aip132.lineage import operator_lineage
+
+    src = ObjectStoragePath((tmp_path / "src" / "b" / "x.csv").resolve().as_uri())
+    dst = ObjectStoragePath((tmp_path / "out" / "b" / "x.csv").resolve().as_uri())
+    lineage = operator_lineage([(src, dst)], output_names=["x.csv"])
+    _, outputs = _ids(lineage)
+    assert [name for _ns, name in outputs] == [openlineage_identity(dst)[1]]
+    assert outputs[0][1] != "x.csv"
+
+
+def test_in_process_lineage_cache_is_popped_on_read_and_bounded(tmp_path: Path, monkeypatch):
+    from aip132 import lineage
+    from aip132.lineage import complete_facets, record_copied
+
+    monkeypatch.setattr(lineage, "_COPIED", type(lineage._COPIED)())
+    monkeypatch.setattr(lineage, "_COPIED_MAX", 3)
+
+    class _Op:
+        dag_id = "dag"
+        task_id = "copy"
+        src = (tmp_path / "src").resolve().as_uri() + "/"
+        dst = (tmp_path / "dst").resolve().as_uri() + "/"
+        source_conn_id = None
+        dest_conn_id = None
+        keep_structure = True
+
+    src_a = ObjectStoragePath((tmp_path / "src" / "a.txt").resolve().as_uri())
+    dst_a = ObjectStoragePath((tmp_path / "dst" / "a.txt").resolve().as_uri())
+
+    def _ti(run_id):
+        return type("TI", (), {"map_index": -1, "run_id": run_id})()
+
+    for run in range(5):
+        record_copied(_Op(), [(src_a, dst_a)], [dst_a.key], context={"run_id": f"run{run}", "ti": _ti(f"run{run}")})
+    assert [key[2] for key in lineage._COPIED] == ["run2", "run3", "run4"]
+
+    _, outputs = _ids(complete_facets(_Op(), _ti("run3")))
+    assert any(name.endswith("a.txt") for _ns, name in outputs)
+    assert [key[2] for key in lineage._COPIED] == ["run2", "run4"]
+    # Read again: the entry is gone, so the hook falls back to the start datasets.
+    _, again = _ids(complete_facets(_Op(), _ti("run3")))
+    assert [name for _ns, name in again] == [openlineage_identity(ObjectStoragePath(_Op.dst), original=_Op.dst)[1]]
