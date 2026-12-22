@@ -4,7 +4,11 @@
 name: aip132
 
 on:
+  # Branches with an open pull request run through pull_request; a push
+  # trigger on every branch ran each check twice. Other branches can run
+  # it by hand (workflow_dispatch).
   push:
+    branches: [main]
   pull_request:
   workflow_dispatch:
 
