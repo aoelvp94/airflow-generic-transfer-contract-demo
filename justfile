@@ -243,8 +243,8 @@ experiment-all-pairs:
 
 
 # AIP-132 phase 1. Separate venv so the default demo env stays free of Airflow.
-# Unit tests only (file:// and memory://). Integration is documented in
-# docs/AIP-132-demo.md and needs `just up`.
+# Unit tests and the file:// / memory:// conformance suite. Integration is
+# documented in docs/AIP-132-demo.md and needs `just up`.
 aip132-test:
     #!/usr/bin/env bash
     set -euo pipefail
@@ -259,7 +259,7 @@ aip132-test:
     export AIRFLOW_HOME="${AIRFLOW_HOME:-$PWD/.airflow-aip132}"
     export AIRFLOW__CORE__LOAD_EXAMPLES=False
     export AIRFLOW__CORE__UNIT_TEST_MODE=True
-    "$PY" -m pytest -v -m 'not integration and not e2e' tests/unit/test_aip132_file_transfer.py tests/unit/test_aip132_openlineage.py
+    "$PY" -m pytest -v -m 'not integration and not e2e' tests/unit/test_aip132_file_transfer.py tests/unit/test_aip132_openlineage.py tests/conformance/test_storage_contract.py
 
 aip132-demo:
     #!/usr/bin/env bash
@@ -315,6 +315,15 @@ aip132-e2e:
     cp -a src/aip132 aip132/docker/build/aip132
     find aip132/docker/build -type d -name __pycache__ -print0 | xargs -0 -r rm -rf
     cp examples/aip132_s3_prefix_to_gcs.py aip132/docker/build/aip132_s3_prefix_to_gcs.py
+    # The base image is the only step that needs Docker Hub and PyPI. Build it
+    # when it is missing or Dockerfile.base changed; otherwise reuse it.
+    BASE=aip132-airflow-base:3.4.0
+    base_sha=$(shasum -a 256 aip132/docker/Dockerfile.base | cut -d' ' -f1)
+    have_sha=$(docker image inspect "$BASE" --format '{{ "{{" }} index .Config.Labels "aip132.base.sha256" {{ "}}" }}' 2>/dev/null || true)
+    if [[ "$have_sha" != "$base_sha" ]]; then
+        echo "building $BASE (Dockerfile.base changed or image missing)"
+        docker build -f aip132/docker/Dockerfile.base --label "aip132.base.sha256=$base_sha" -t "$BASE" aip132/docker
+    fi
     "${COMPOSE[@]}" up -d --build
     echo "waiting for the Airflow API and scheduler"
     api_ok=0
