@@ -15,7 +15,7 @@ The pair mapping below is the one this repository already records. Policy rows a
 
 | Argument | Behaviour |
 |---|---|
-| `src`, `dst` | String or `ObjectStoragePath`. A source string that ends with `/` is a prefix even when the path does not exist and even after `ObjectStoragePath` drops the slash. A missing prefix returns `[]`. A source that is not a prefix is one object. |
+| `src`, `dst` | String or `ObjectStoragePath`. A source string that ends with `/` is a prefix even when the path does not exist and even after `ObjectStoragePath` drops the slash. A prefix that does not exist raises `FileNotFoundError`, so a typo in `src` fails instead of reporting an empty copy; an existing empty folder returns `[]`. When `dst` lies inside `src` on the same storage (`data/` to `data/backup/`), keys under `dst` are left out, so a re-run does not copy the earlier copy again; the same prefix on both sides raises `ValueError`. A source that is not a prefix is one object. |
 | `source_conn_id`, `dest_conn_id` | Used when the path is a string. |
 | `overwrite` | Default `False`. Prefix: keys already at the planned destination are left in place and omitted from the return value. The check is one destination listing, not a per-key `exists`. Single file: `False` raises `ValueError` if the destination file exists. `True` replaces. |
 | `keep_structure` | Default `True`: the destination key is the source key relative to the source prefix. `False`: basename only. Two source keys that share a destination key raise `ValueError` before any object is copied. |
