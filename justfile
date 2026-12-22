@@ -283,7 +283,7 @@ aip132-final-check:
     "$PY" -m pytest -v tests/unit/test_aip132_final.py
 
 # AST scan for a new *To*Operator class, plus the guard's unit tests.
-# This repository has no pre-commit config; the script is the hook entry.
+# .pre-commit-config.yaml runs the same scan as a local hook.
 pair-operator-guard:
     #!/usr/bin/env bash
     set -euo pipefail

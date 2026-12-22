@@ -39,7 +39,9 @@ It does not need a new hook.
 
 `tools/pair_operator_guard` parses Python with the `ast` module. A class whose
 name matches `*To*Operator` (`S3ToGCSOperator`, `SqlToS3Operator`, `ToOperator`)
-fails the check unless the allowlist names it. The match is case-sensitive.
+fails the check unless the allowlist names it. The match is case-sensitive, and
+`To` must start a CamelCase word: the next character is an uppercase letter or
+a digit.
 
 Ignored names:
 
@@ -50,6 +52,18 @@ Ignored names:
 | `S3ToGCS` | Does not end in `Operator`. |
 | `GCSToGCSOperatorShim` | Does not end in `Operator`. |
 | `AutoOperator` | The letters are `to`, not `To`. |
+| `PubSubCreateTopicOperator` | `To` is inside the word `Topic`. |
+| `GenAICountTokensOperator` | `To` is inside the word `Tokens`. |
+
+Against the 899 `*Operator` classes in the providers installed by
+`just pair-operator-guard` (Airflow 3.4.0 constraints), the word rule drops 10
+names that the plain `*To*Operator` glob matched (the `*Topic*` operators of
+Pub/Sub, Managed Kafka and Azure Service Bus, and `GenAICountTokensOperator`)
+and drops no pair operator. Three names still match without being a
+source-to-destination pair: `CloudSpeechToTextRecognizeSpeechOperator`,
+`CloudTextToSpeechSynthesizeOperator` and
+`CloudVisionAddProductToProductSetOperator`. They go on the allowlist if a
+scanned tree defines them.
 
 `tools/pair_operator_guard/allowlist.txt` is the list. A bare name allowlists
 that class in every scanned file. `relative/path.py:ClassName` allowlists one
@@ -69,9 +83,11 @@ The shims in this repository do that.
 
 ### Providers pre-commit
 
-This repository has no `.pre-commit-config.yaml`, so the script is not
-installed as a hook here. `just pair-operator-guard` is the runner. The CLI
-is the hook entry Airflow's provider checks already use: paths on argv
+`.pre-commit-config.yaml` in this repository runs the script as a local hook
+on changed Python files under `src/` (`uvx pre-commit install`, or
+`uvx pre-commit run --all-files`). `just pair-operator-guard` also runs it,
+with the unit tests. The CLI is the hook entry Airflow's provider checks
+already use: paths on argv
 (`pass_filenames: true`), one finding per line, exit 1 when a class is
 outside the allowlist, exit 2 when a file does not parse.
 

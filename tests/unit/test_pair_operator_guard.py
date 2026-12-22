@@ -83,6 +83,36 @@ class CopyOperator:
     assert not is_pair_operator_name("GCSToGCSOperatorShim")
 
 
+@pytest.mark.parametrize(
+    "name",
+    [
+        "PubSubCreateTopicOperator",
+        "ManagedKafkaListTopicsOperator",
+        "AzureServiceBusTopicCreateOperator",
+        "GenAICountTokensOperator",
+        "TokenRefreshOperator",
+        "ToolOperator",
+    ],
+)
+def test_to_inside_a_word_is_not_a_pair(name: str) -> None:
+    assert not is_pair_operator_name(name)
+
+
+@pytest.mark.parametrize(
+    "name",
+    [
+        "S3ToGCSOperator",
+        "GoogleAdsToGcsOperator",
+        "TopicToS3Operator",
+        "BigQueryToMsSqlOperator",
+        "LocalFilesystemToWasbOperator",
+        "HttpTo3rdPartyOperator",
+    ],
+)
+def test_camelcase_to_is_a_pair(name: str) -> None:
+    assert is_pair_operator_name(name)
+
+
 def test_allowlist_ignores_comments_and_blank_lines() -> None:
     text = """
 # historical operators

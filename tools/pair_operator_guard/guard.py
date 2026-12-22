@@ -4,8 +4,12 @@ The scan is an AST walk. It does not import the module and it does not
 execute it. A class created by assigning ``__name__`` after the class
 statement is not a new class statement and is not reported.
 
-Names are case-sensitive. ``S3ToGCSOperator`` matches. ``FileTransferOperator``,
-``S3ToGCS``, and ``GCSToGCSOperatorShim`` do not.
+Names are case-sensitive, and "To" must start a CamelCase word: the next
+character is an uppercase letter or a digit. ``S3ToGCSOperator`` matches.
+``FileTransferOperator``, ``S3ToGCS``, ``GCSToGCSOperatorShim``,
+``PubSubCreateTopicOperator`` and ``GenAICountTokensOperator`` do not.
+A name such as ``CloudTextToSpeechSynthesizeOperator`` still matches; add it
+to the allowlist if it is not a source-to-destination pair.
 """
 
 from __future__ import annotations
@@ -17,8 +21,9 @@ import sys
 from dataclasses import dataclass
 from pathlib import Path
 
-# Glob *To*Operator, case-sensitive. Either side of "To" may be empty.
-_PAIR_OPERATOR_NAME = re.compile(r".*To.*Operator\Z")
+# *To*Operator, case-sensitive, where "To" starts a CamelCase word ("Topic",
+# "Tokens" do not). Either side of "To" may be empty.
+_PAIR_OPERATOR_NAME = re.compile(r".*To(?=[A-Z0-9]).*Operator\Z")
 
 _REPO_ROOT = Path(__file__).resolve().parents[2]
 _DEFAULT_ALLOWLIST = Path(__file__).resolve().parent / "allowlist.txt"
