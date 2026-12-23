@@ -329,6 +329,23 @@ def _known(path: ObjectStoragePath, existing: set[str]) -> bool:
     return bool((_forms(path.path) | _forms(path.key)) & existing)
 
 
+def _raise_if_escapes(relative: str, *, source: object, root: object) -> None:
+    """Refuse a relative key with a ``.`` or ``..`` segment.
+
+    :func:`child_path` joins each segment onto the destination. A ``file://``
+    or ``sftp://`` filesystem resolves ``..`` there, so a source key such as
+    ``pre/../../x`` would be written outside ``root``. Object stores keep the
+    segment literally, but the key is refused on every protocol so the result
+    does not depend on the destination. Upstream's ``S3ToSFTPOperator`` and
+    ``S3ToFTPOperator`` refuse the same keys.
+    """
+    if any(part in {".", ".."} for part in relative.split("/")):
+        raise ValueError(
+            f"Refusing to copy {source}: key {relative!r} has a '.' or '..' "
+            f"segment and could resolve outside {root}"
+        )
+
+
 def _layout_relative(relative: str, *, keep_structure: bool, marker: bool) -> str:
     """Destination relative key.
 
@@ -426,6 +443,8 @@ def plan_prefix_copy(
         dest_rel = _layout_relative(rel, keep_structure=keep_structure, marker=is_marker)
         if not dest_rel:
             continue
+        # Raised while planning, so nothing has been copied yet.
+        _raise_if_escapes(dest_rel, source=entry["name"], root=dst)
         planned.append(
             PlannedCopy(
                 source=child_path(src, rel),
@@ -685,9 +704,11 @@ def _single_file_target(src: ObjectStoragePath, dst: ObjectStoragePath) -> Objec
     if fsspec_rules:
         return dst / src.name if dst.is_dir() else dst
     if dst.key.endswith(dst.sep) or not dst.key:
+        _raise_if_escapes(src.key, source=src, root=dst)
         dst.mkdir(exist_ok=True, parents=True)
         return dst / src.key
     if dst.is_dir():
+        _raise_if_escapes(src.key, source=src, root=dst)
         return dst / src.key
     return dst
 
