@@ -129,7 +129,8 @@ OPERATORS: dict[str, OperatorSpec] = {
             "missing key; copy_path raises. confirm stats the upload, and "
             "execute returns None. sftp:// needs "
             "apache-airflow-providers-sftp 5.7.0 or later with the sshfs "
-            "extra; this repository does not test it.",
+            "extra. copy_path to and from sftp:// is covered by "
+            "tests/integration/test_aip132_sftp.py.",
         ),
         _spec(
             "S3ToFTPOperator",

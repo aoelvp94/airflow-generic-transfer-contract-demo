@@ -52,7 +52,7 @@ uv pip install -e '.[dev,iceberg,emulators,adbc]'
 # Unit, parity, edge cases, ADBC (skipped if the extra is missing), audit classifier.
 .venv/bin/pytest -v -m 'not integration'
 
-# Object-store emulators: Adobe S3Mock, fake-gcs-server, Azurite.
+# Object-store emulators: Adobe S3Mock, fake-gcs-server, Azurite, and an SFTP server.
 ./emulators/emulators.sh up          # or: just up; waits up to EMULATORS_WAIT_SECONDS (120) each
 .venv/bin/pytest -v -m integration
 .venv/bin/python benchmarks/bench.py  # pagination: 10/25 vs 25/25
@@ -74,6 +74,7 @@ Pinned emulator images (`emulators/docker-compose.yml`):
 | S3 | `adobe/s3mock:3.12.0` (MinIO profile: `EMULATOR_S3_BACKEND=minio`) |
 | GCS | `fsouza/fake-gcs-server:1.56.1` |
 | Azure | `mcr.microsoft.com/azure-storage/azurite:3.37.0` |
+| SFTP | `lscr.io/linuxserver/openssh-server:10.3_p1-r2-ls248` (port 12222, `aip132`/`aip132`; tests attach `sshfs` as `sftp://`) |
 
 Connection settings are in `emulators/emulators.env`. Quote Azure's connection
 string: it contains `;`.

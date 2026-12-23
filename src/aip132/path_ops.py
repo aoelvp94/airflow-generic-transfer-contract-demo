@@ -41,7 +41,12 @@ _MARKER_COPY = "copy"
 FOLDER_MARKER_POLICIES = (_MARKER_SKIP, _MARKER_COPY)
 # Local directories are not object keys. Object-store rows typed as
 # directories still are (the zero-byte marker), so they stay copyable.
-_FILE_PROTOCOLS = {"file", "local", "memory"}
+# Filesystems with real directories that open a write target in place and
+# truncate it. sftp/ssh (sshfs) behave like a local disk here: no implicit
+# parent directories, and a failed write leaves a truncated file.
+_FILE_PROTOCOLS = {"file", "local", "memory", "sftp", "ssh"}
+# memory:// creates parents on write; the others need them made first.
+_NEEDS_PARENT_DIRS = {"file", "local", "sftp", "ssh"}
 _DIRECTORY_TYPES = {"directory", "dir"}
 # adlfs strips the trailing slash from a blob name, so a marker blob
 # ``nested/`` is listed as ``nested`` (type ``file``, size 0). The slash is
@@ -362,7 +367,7 @@ def _layout_relative(relative: str, *, keep_structure: bool, marker: bool) -> st
 
 
 # Protocols that name the same storage under another scheme.
-_SAME_STORAGE = {"gcs": "gs", "s3a": "s3", "abfss": "abfs", "az": "abfs", "": "file", "local": "file"}
+_SAME_STORAGE = {"gcs": "gs", "s3a": "s3", "abfss": "abfs", "az": "abfs", "": "file", "local": "file", "ssh": "sftp"}
 
 
 def _nested_destination(src: ObjectStoragePath, dst: ObjectStoragePath) -> str | None:
@@ -458,7 +463,7 @@ def plan_prefix_copy(
 
 
 def _prepare_file_parent(dst: ObjectStoragePath) -> None:
-    if (dst.protocol or "file") not in {"file", "local"}:
+    if (dst.protocol or "file") not in _NEEDS_PARENT_DIRS:
         return
     parent = dst.parent
     mkdir = getattr(parent, "mkdir", None)
@@ -477,7 +482,7 @@ def _copy_stream(reader: Any, writer: Any, chunk_size: int) -> None:
 
 
 def _local_like(path: ObjectStoragePath) -> bool:
-    """``file`` and ``memory`` open a write target in place and truncate it."""
+    """``file``, ``memory`` and ``sftp`` open a write target in place and truncate it."""
     return (path.protocol or "file") in _FILE_PROTOCOLS
 
 
@@ -564,7 +569,7 @@ def stream_copy(
 
     A failed copy leaves ``dst`` as it was before the call: absent, or the
     previous object. On object stores the write is committed only after the
-    last chunk and discarded on error. On ``file`` and ``memory``, which
+    last chunk and discarded on error. On ``file``, ``memory`` and ``sftp``, which
     truncate on open, the bytes go to a temp sibling that is renamed onto
     ``dst`` once complete. A retry with ``overwrite=False`` therefore never
     sees a truncated object.
