@@ -52,13 +52,10 @@ jobs:
           uv pip install --python .venv-aip132/bin/python -e '.[dev,aip132]' \
             --constraint 'https://raw.githubusercontent.com/apache/airflow/constraints-3.4.0/constraints-3.12.txt'
       - name: Start the emulators
-        # S3Mock can take longer than emulators.sh's own wait on a cold runner.
-        run: |
-          for attempt in 1 2 3 4 5 6; do
-            ./emulators/emulators.sh up && exit 0
-            sleep 10
-          done
-          exit 1
+        # A cold runner pulls three images and starts a JVM for S3Mock.
+        env:
+          EMULATORS_WAIT_SECONDS: "300"
+        run: ./emulators/emulators.sh up
       - name: Integration tests (fail on a skip)
         run: |
           AIRFLOW_HOME=$PWD/.airflow-aip132 .venv-aip132/bin/python -m pytest -v -rs \
@@ -81,12 +78,10 @@ jobs:
         with:
           tool: just
       - name: Start the emulators
-        run: |
-          for attempt in 1 2 3 4 5 6; do
-            ./emulators/emulators.sh up && exit 0
-            sleep 10
-          done
-          exit 1
+        # A cold runner pulls three images and starts a JVM for S3Mock.
+        env:
+          EMULATORS_WAIT_SECONDS: "300"
+        run: ./emulators/emulators.sh up
       - name: just aip132-e2e
         run: just aip132-e2e
       - name: Upload the compose log

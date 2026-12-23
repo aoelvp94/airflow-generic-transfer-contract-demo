@@ -53,7 +53,7 @@ uv pip install -e '.[dev,iceberg,emulators,adbc]'
 .venv/bin/pytest -v -m 'not integration'
 
 # Object-store emulators: Adobe S3Mock, fake-gcs-server, Azurite.
-./emulators/emulators.sh up          # or: just up
+./emulators/emulators.sh up          # or: just up; waits up to EMULATORS_WAIT_SECONDS (120) each
 .venv/bin/pytest -v -m integration
 .venv/bin/python benchmarks/bench.py  # pagination: 10/25 vs 25/25
 ./emulators/emulators.sh down

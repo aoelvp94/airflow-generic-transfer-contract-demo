@@ -110,14 +110,16 @@ stall still failed a full run afterward. The readiness check addresses the
 cold request path. The VM memory setting is local and is not set by Compose.
 
 Before each rerun, preserve `aip132/docker/e2e-compose.log`, which cleanup
-replaces. If S3Mock misses startup readiness, start the emulators manually
-and wait for all three before invoking the recipe:
+replaces. `emulators.sh wait` allows each emulator 120 seconds
+(`EMULATORS_WAIT_SECONDS`) and needs three good answers in a row. If S3Mock
+still misses that on a loaded machine, raise the limit and wait for all three
+before invoking the recipe:
 
 ```bash
 mkdir -p /tmp/aip132-evidence
 cp aip132/docker/e2e-compose.log /tmp/aip132-evidence/compose-before-$(date +%Y%m%d-%H%M%S).log
 docker compose -f emulators/docker-compose.yml up -d
-./emulators/emulators.sh wait  # repeat until all three are ready
+EMULATORS_WAIT_SECONDS=300 ./emulators/emulators.sh wait
 just aip132-e2e
 ```
 
