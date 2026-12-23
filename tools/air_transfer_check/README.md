@@ -32,6 +32,8 @@ module this repository maps:
 | `GCSToAzureBlobStorageOperator` | No |
 | `AzureBlobStorageToGCSOperator` | No |
 | `LocalFilesystemToWasbOperator` | No |
+| `S3ToSFTPOperator` | No |
+| `S3ToFTPOperator` | No |
 
 `FileTransferOperator` and `PrefixFileTransferOperator` are not flagged.
 
@@ -74,6 +76,12 @@ those defaults:
 - `S3CopyPrefixOperator` always replaces, copies markers, and returns `None`.
 - WASB operators target the blob service. `ObjectStoragePath` does not
   construct `wasb`.
+- `S3ToSFTPOperator` and `S3ToFTPOperator` select keys by file name
+  (`s3_filenames`), can rename them (`sftp_filenames`, `ftp_filenames`),
+  refuse a key that resolves outside the destination path, and can skip a
+  missing key. `copy_path` has no filter or rename. `sftp://` needs
+  `apache-airflow-providers-sftp` 5.7.0 or later with the `sshfs` extra and
+  is not tested here. No provider registers `ftp://` for `ObjectStoragePath`.
 
 Those calls are reported with a hint and the source is left unchanged.
 
