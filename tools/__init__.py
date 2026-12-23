@@ -1,1 +1,1 @@
-"""Local tools. Not part of the transfer package."""
+"""Small repo-local tools. Not part of the installed package."""
