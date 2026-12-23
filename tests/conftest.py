@@ -40,6 +40,32 @@ def emulators_available() -> bool:
     return _http_up(f"{s3}/") and _http_up(f"{gcs_host}/storage/v1/b") and _http_up(azure)
 
 
+def sftp_available() -> bool:
+    """True when the SFTP emulator sends an SSH banner and sshfs is installed."""
+    import socket
+
+    load_emulator_env()
+    try:
+        import sshfs  # noqa: F401
+    except ImportError:
+        return False
+    host = os.environ.get("SFTP_HOST", "127.0.0.1")
+    port = int(os.environ.get("SFTP_PORT", "12222"))
+    try:
+        with socket.create_connection((host, port), timeout=2) as sock:
+            sock.settimeout(2)
+            return sock.recv(8).startswith(b"SSH-2.0")
+    except OSError:
+        return False
+
+
+@pytest.fixture(scope="session")
+def require_sftp():
+    if not sftp_available():
+        pytest.skip("SFTP emulator not running or sshfs not installed (just up)")
+    load_emulator_env()
+
+
 @pytest.fixture(scope="session")
 def require_emulators():
     if not emulators_available():

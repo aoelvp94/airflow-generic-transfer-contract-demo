@@ -60,10 +60,38 @@ wait_http() {
   return 1
 }
 
+# An SSH server is up when it sends its version banner. Same deadline and
+# streak rules as wait_http.
+wait_ssh() {
+  local host="$1" port="$2" name="$3" service="$4"
+  local deadline=$(( $(date +%s) + ${EMULATORS_WAIT_SECONDS:-120} ))
+  local need="${EMULATORS_WAIT_STREAK:-3}" streak=0 banner="none" started
+  started=$(date +%s)
+  while (( $(date +%s) < deadline )); do
+    banner=$( (exec 3<>"/dev/tcp/${host}/${port}" && IFS= read -r -t 2 line <&3 && printf '%s' "$line") 2>/dev/null || true)
+    if [[ "$banner" == SSH-2.0* ]]; then
+      streak=$(( streak + 1 ))
+      if (( streak >= need )); then
+        echo "ok  $name (${host}:${port} ${banner%$'\r'}, $(( $(date +%s) - started ))s)"
+        return 0
+      fi
+    else
+      streak=0
+    fi
+    sleep 1
+  done
+  echo "FAIL $name not ready after ${EMULATORS_WAIT_SECONDS:-120}s: ${host}:${port} (last banner: ${banner:-none})" >&2
+  if [[ -n "$service" ]]; then
+    "${COMPOSE[@]}" ps "$service" >&2 || true
+    "${COMPOSE[@]}" logs --tail=30 "$service" >&2 || true
+  fi
+  return 1
+}
+
 cmd_up() {
   load_env
   echo "DOCKER_HOST=${DOCKER_HOST:-unix:///var/run/docker.sock}"
-  "${COMPOSE[@]}" up -d s3 gcs azure
+  "${COMPOSE[@]}" up -d s3 gcs azure sftp
   cmd_wait
 }
 
@@ -88,6 +116,7 @@ cmd_wait() {
   wait_http "$(_gcs_base)/storage/v1/b" "gcs(fake-gcs)" "200" gcs
   # Azurite answers 400 on / when it is up.
   wait_http "http://127.0.0.1:10000/" "azure(azurite)" "2[0-9][0-9]|400|403|404|405" azure
+  wait_ssh "${SFTP_HOST}" "${SFTP_PORT}" "sftp(openssh)" sftp
   echo "all emulators ready"
 }
 
@@ -100,6 +129,11 @@ cmd_status() {
     code=$(curl -s -o /dev/null -w '%{http_code}' --connect-timeout 1 "$2" || echo down)
     echo "$1 -> $code ($2)"
   done
+  if (exec 3<>"/dev/tcp/${SFTP_HOST}/${SFTP_PORT}") 2>/dev/null; then
+    echo "sftp -> open (${SFTP_HOST}:${SFTP_PORT})"
+  else
+    echo "sftp -> down (${SFTP_HOST}:${SFTP_PORT})"
+  fi
 }
 
 cmd_logs() {

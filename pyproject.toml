@@ -43,6 +43,9 @@ aip132 = [
   "s3fs==2026.9.0",
   "gcsfs==2026.10.1",
   "adlfs==2026.8.0",
+  # sftp:// in the integration tests. Not in the Airflow 3.4.0 constraint
+  # set; its asyncssh dependency is (2.24.1).
+  "sshfs==2026.11.1",
 ]
 dev = ["pytest", "requests-mock"]
 

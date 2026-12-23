@@ -80,8 +80,9 @@ those defaults:
   (`s3_filenames`), can rename them (`sftp_filenames`, `ftp_filenames`),
   refuse a key that resolves outside the destination path, and can skip a
   missing key. `copy_path` has no filter or rename. `sftp://` needs
-  `apache-airflow-providers-sftp` 5.7.0 or later with the `sshfs` extra and
-  is not tested here. No provider registers `ftp://` for `ObjectStoragePath`.
+  `apache-airflow-providers-sftp` 5.7.0 or later with the `sshfs` extra;
+  `copy_path` to and from `sftp://` runs against an SFTP server in
+  `tests/integration/test_aip132_sftp.py`. No provider registers `ftp://` for `ObjectStoragePath`.
 
 Those calls are reported with a hint and the source is left unchanged.
 
