@@ -28,24 +28,35 @@ load_env() {
   set +a
 }
 
+# Readiness: each service must answer with an expected status code
+# EMULATORS_WAIT_STREAK times in a row (default 3), one second apart, within
+# EMULATORS_WAIT_SECONDS (default 120) of the start of its own wait. A 5xx or a
+# dropped connection resets the streak. The expected codes match what
+# tests/conftest.py accepts, so "ready" here means the integration tests will
+# not skip.
 wait_http() {
-  local url="$1" name="$2" attempts="${3:-60}"
-  local i
-  for i in $(seq 1 "$attempts"); do
-    if curl -sf --connect-timeout 1 "$url" >/dev/null 2>&1 \
-      || curl -sf --connect-timeout 1 -o /dev/null -w '' "$url" >/dev/null 2>&1; then
-      echo "ok  $name ($url)"
-      return 0
+  local url="$1" name="$2" expect="$3" service="$4"
+  local deadline=$(( $(date +%s) + ${EMULATORS_WAIT_SECONDS:-120} ))
+  local need="${EMULATORS_WAIT_STREAK:-3}" streak=0 code="none" started
+  started=$(date +%s)
+  while (( $(date +%s) < deadline )); do
+    code=$(curl -s -o /dev/null -w '%{http_code}' --connect-timeout 1 --max-time 3 "$url" || true)
+    if [[ "$code" =~ ^(${expect})$ ]]; then
+      streak=$(( streak + 1 ))
+      if (( streak >= need )); then
+        echo "ok  $name ($url http=$code, $(( $(date +%s) - started ))s)"
+        return 0
+      fi
+    else
+      streak=0
     fi
-    # Some emulators return 403/400/404 on / — treat any HTTP response as up.
-    code=$(curl -s -o /dev/null -w '%{http_code}' --connect-timeout 1 "$url" || true)
-    if [[ "$code" =~ ^[12345][0-9][0-9]$ ]]; then
-      echo "ok  $name ($url http=$code)"
-      return 0
-    fi
-    sleep 0.5
+    sleep 1
   done
-  echo "FAIL $name did not become ready: $url" >&2
+  echo "FAIL $name not ready after ${EMULATORS_WAIT_SECONDS:-120}s: $url (last http=$code, expected $expect)" >&2
+  if [[ -n "$service" ]]; then
+    "${COMPOSE[@]}" ps "$service" >&2 || true
+    "${COMPOSE[@]}" logs --tail=30 "$service" >&2 || true
+  fi
   return 1
 }
 
@@ -72,9 +83,11 @@ _gcs_base() {
 
 cmd_wait() {
   load_env
-  wait_http "${S3_ENDPOINT}/" "s3(s3mock)"
-  wait_http "$(_gcs_base)/storage/v1/b" "gcs(fake-gcs)"
-  wait_http "http://127.0.0.1:10000/" "azure(azurite)"
+  # S3Mock: the initial bucket must list, not just the root answer.
+  wait_http "${S3_ENDPOINT}/${S3_SRC_BUCKET}?list-type=2" "s3(s3mock)" "200" s3
+  wait_http "$(_gcs_base)/storage/v1/b" "gcs(fake-gcs)" "200" gcs
+  # Azurite answers 400 on / when it is up.
+  wait_http "http://127.0.0.1:10000/" "azure(azurite)" "2[0-9][0-9]|400|403|404|405" azure
   echo "all emulators ready"
 }
 
