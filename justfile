@@ -402,3 +402,16 @@ aip132-e2e:
     export AIRFLOW__CORE__LOAD_EXAMPLES=False
     export AIRFLOW__CORE__UNIT_TEST_MODE=True
     "$PY" -m pytest -vv -s tests/e2e/test_aip132_scheduler.py
+
+# singledispatch versus the Protocol checks. No Airflow extra.
+singledispatch-check:
+    #!/usr/bin/env bash
+    set -euo pipefail
+    export PATH="${HOME}/.local/bin:${PATH}"
+    # requires-python is >=3.10, so the claims are checked on every supported minor version.
+    for version in 3.10 3.11 3.12 3.13; do
+        uv run --no-project --python "$version" python -c 'import sys; print("CPython", sys.version.split()[0])'
+        uv run --no-project --python "$version" --with pytest \
+            python -m pytest -q --noconftest tests/unit/test_singledispatch_vs_protocol.py
+    done
+    uv run --no-project --python 3.12 python examples/singledispatch_vs_protocol.py
