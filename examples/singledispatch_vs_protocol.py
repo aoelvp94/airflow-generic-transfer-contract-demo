@@ -13,6 +13,7 @@ import importlib.util
 import sys
 from functools import singledispatch, singledispatchmethod
 from pathlib import Path
+from typing import Protocol, runtime_checkable
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "src"))
@@ -21,7 +22,7 @@ from generic_transfer.contract import BatchReadable, BatchWritable, FileCopyable
 from generic_transfer.operator import GenericFileTransfer, GenericRecordTransfer  # noqa: E402
 
 
-class S3Hook:
+class FakeS3Hook:
     """Implements the file protocol and both record protocols."""
 
     def copy_files(self, **params: object) -> str:
@@ -35,7 +36,7 @@ class S3Hook:
         return "s3-write"
 
 
-class GCSHook:
+class FakeGCSHook:
     """Implements only the file protocol. Not registered with singledispatch by name."""
 
     def copy_files(self, **params: object) -> str:
@@ -47,6 +48,16 @@ class OnlyCopy:
 
     def copy_files(self, **params: object) -> str:
         return "new"
+
+
+class NewBothHook:
+    """A new store with the file protocol and batch reads. Nothing registers this class."""
+
+    def copy_files(self, **params: object) -> str:
+        return "new-both"
+
+    def read_batches(self, **params: object):
+        yield {"system": "new-both"}
 
 
 @singledispatch
@@ -77,14 +88,81 @@ def _either_batch(hook: BatchReadable) -> str:
     return "batch"
 
 
+# Workaround 1: register the concrete class. It is first in the MRO, so it
+# wins over both Protocol registrations, but only for that class.
+@singledispatch
+def by_concrete_class(hook: object) -> str:
+    return "default"
+
+
+@by_concrete_class.register
+def _concrete_file(hook: FileCopyable) -> str:
+    del hook
+    return "file"
+
+
+@by_concrete_class.register
+def _concrete_batch(hook: BatchReadable) -> str:
+    del hook
+    return "batch"
+
+
+@by_concrete_class.register(FakeS3Hook)
+def _concrete_s3(hook: FakeS3Hook) -> str:
+    del hook
+    return "s3-concrete"
+
+
+# Workaround 2: register an intersection Protocol. It resolves every hook that
+# implements both, but it returns one answer per object, whatever the role.
+@runtime_checkable
+class FileAndBatch(FileCopyable, BatchReadable, Protocol):
+    """Both the file protocol and batch reads."""
+
+
+@singledispatch
+def by_intersection(hook: object) -> str:
+    return "default"
+
+
+@by_intersection.register
+def _intersection_file(hook: FileCopyable) -> str:
+    del hook
+    return "file"
+
+
+@by_intersection.register
+def _intersection_batch(hook: BatchReadable) -> str:
+    del hook
+    return "batch"
+
+
+@by_intersection.register
+def _intersection_both(hook: FileAndBatch) -> str:
+    del hook
+    return "file-and-batch"
+
+
+def ambiguity_workarounds() -> dict[str, str]:
+    """What each workaround returns for the registered and a new two-protocol hook."""
+    results: dict[str, str] = {}
+    for label, func in (("concrete", by_concrete_class), ("intersection", by_intersection)):
+        for name, hook in (("FakeS3Hook", FakeS3Hook()), ("NewBothHook", NewBothHook())):
+            try:
+                results[f"{label}:{name}"] = func(hook)
+            except RuntimeError as exc:
+                results[f"{label}:{name}"] = type(exc).__name__
+    return results
+
+
 @singledispatch
 def by_source(src: object, dst: object) -> str:
     del dst
     return f"unregistered:{type(src).__name__}"
 
 
-@by_source.register(S3Hook)
-def _by_s3_source(src: S3Hook, dst: object) -> str:
+@by_source.register(FakeS3Hook)
+def _by_s3_source(src: FakeS3Hook, dst: object) -> str:
     del src, dst
     return "s3-source"
 
@@ -97,8 +175,8 @@ class Chooser:
         del dst
         return f"method-default:{type(src).__name__}"
 
-    @strategy.register(S3Hook)
-    def _s3(self, src: S3Hook, dst: object) -> str:
+    @strategy.register(FakeS3Hook)
+    def _s3(self, src: FakeS3Hook, dst: object) -> str:
         del src, dst
         return "method-s3-source"
 
@@ -136,7 +214,7 @@ def capability(source: object, dest: object) -> str:
     return "neither"
 
 
-def run_real_operators(hook: S3Hook) -> tuple[str, str]:
+def run_real_operators(hook: FakeS3Hook) -> tuple[str, str]:
     """The same object can be a file destination or a record endpoint.
 
     ``GenericFileTransfer`` checks ``FileCopyable``. ``GenericRecordTransfer``
@@ -152,14 +230,14 @@ def run_real_operators(hook: S3Hook) -> tuple[str, str]:
     return copied, written
 
 
-def dispatch_on_source(src: S3Hook) -> tuple[str, str]:
+def dispatch_on_source(src: FakeS3Hook) -> tuple[str, str]:
     """One registration serves every destination type."""
-    return by_source(src, GCSHook()), by_source(src, S3Hook())
+    return by_source(src, FakeGCSHook()), by_source(src, FakeS3Hook())
 
 
-def dispatch_on_method(src: S3Hook) -> tuple[str, str]:
+def dispatch_on_method(src: FakeS3Hook) -> tuple[str, str]:
     chooser = Chooser()
-    return chooser.strategy(src, GCSHook()), chooser.strategy(src, S3Hook())
+    return chooser.strategy(src, FakeGCSHook()), chooser.strategy(src, FakeS3Hook())
 
 
 def pair_rows() -> tuple[dict[str, str], dict[str, str]]:
@@ -169,18 +247,19 @@ def pair_rows() -> tuple[dict[str, str], dict[str, str]]:
 
 def report() -> str:
     s3s3, s3gcs = pair_rows()
-    source_gcs, source_s3 = dispatch_on_source(S3Hook())
-    method_gcs, method_s3 = dispatch_on_method(S3Hook())
+    source_gcs, source_s3 = dispatch_on_source(FakeS3Hook())
+    method_gcs, method_s3 = dispatch_on_method(FakeS3Hook())
     try:
-        both = by_either_protocol(S3Hook())
+        both = by_either_protocol(FakeS3Hook())
     except RuntimeError as exc:
         both = f"{type(exc).__name__}: {exc}"
     lines = [
-        f"protocol OnlyCopy={by_protocol(OnlyCopy())} GCSHook={by_protocol(GCSHook())}",
-        f"two protocols on S3Hook={both}",
-        f"isinstance S3Hook={protocols_of(S3Hook())}",
-        f"capability S3->S3={capability(S3Hook(), S3Hook())} S3->GCS={capability(S3Hook(), GCSHook())}",
-        f"operators {run_real_operators(S3Hook())}",
+        f"protocol OnlyCopy={by_protocol(OnlyCopy())} FakeGCSHook={by_protocol(FakeGCSHook())}",
+        f"two protocols on FakeS3Hook={both}",
+        f"workarounds {ambiguity_workarounds()}",
+        f"isinstance FakeS3Hook={protocols_of(FakeS3Hook())}",
+        f"capability S3->S3={capability(FakeS3Hook(), FakeS3Hook())} S3->GCS={capability(FakeS3Hook(), FakeGCSHook())}",
+        f"operators {run_real_operators(FakeS3Hook())}",
         f"singledispatch source S3->GCS={source_gcs} S3->S3={source_s3}",
         f"singledispatchmethod S3->GCS={method_gcs} S3->S3={method_s3}",
         (
