@@ -599,6 +599,57 @@ def test_same_source_and_destination_raises(store):
         _execute(PrefixFileTransferOperator, src, src)
 
 
+def _memory_source_with_key(relative: str) -> str:
+    """A memory:// prefix holding ``ok.txt`` and the literal key ``relative``.
+
+    Written with ``fs.pipe_file`` so the key is stored as given; the
+    memory filesystem does not resolve ``..``.
+    """
+    token = uuid.uuid4().hex[:10]
+    src = f"memory:///{token}/pre/"
+    fs = _root(src).fs
+    fs.pipe_file(f"/{token}/pre/ok.txt", b"ok")
+    fs.pipe_file(f"/{token}/pre/{relative}", b"evil")
+    return src
+
+
+@pytest.mark.parametrize("relative", ["../../escaped.txt", "sub/../../escaped.txt", "./escaped.txt"])
+def test_key_escaping_a_file_destination_raises_before_copying(tmp_path: Path, relative: str):
+    src = _memory_source_with_key(relative)
+    out = tmp_path / "a" / "b" / "dst"
+    out.mkdir(parents=True)
+    with pytest.raises(ValueError, match="could resolve outside"):
+        copy_path(src, _prefix_uri(out))
+    # Nothing was copied, inside or outside the destination.
+    assert sorted(p.relative_to(tmp_path).as_posix() for p in tmp_path.rglob("*") if p.is_file()) == []
+
+
+def test_key_escaping_an_object_store_destination_raises_too():
+    src = _memory_source_with_key("../escaped.txt")
+    dst = f"memory:///{uuid.uuid4().hex[:10]}/dst/"
+    with pytest.raises(ValueError, match="could resolve outside"):
+        copy_path(src, dst)
+    assert not child_path(_root(dst), "ok.txt").exists()
+
+
+def test_escaping_key_outside_match_glob_is_not_planned(tmp_path: Path):
+    src = _memory_source_with_key("../../escaped.csv")
+    out = tmp_path / "dst"
+    copied = copy_path(src, _prefix_uri(out), match_glob="*.txt")
+    assert _rels(_prefix_uri(out), copied) == ["ok.txt"]
+
+
+def test_flattened_escaping_key_stays_inside_the_destination(tmp_path: Path):
+    src = _memory_source_with_key("../../escaped.txt")
+    out = tmp_path / "a" / "dst"
+    copied = copy_path(src, _prefix_uri(out), keep_structure=False)
+    assert _rels(_prefix_uri(out), copied) == ["escaped.txt", "ok.txt"]
+    assert sorted(p.relative_to(tmp_path).as_posix() for p in tmp_path.rglob("*") if p.is_file()) == [
+        "a/dst/escaped.txt",
+        "a/dst/ok.txt",
+    ]
+
+
 def test_flatten_versus_keep_structure(store):
     _backend, src, dst_keep = store
     dst_flat = dst_keep[:-1] + "-flat/"
