@@ -34,6 +34,10 @@ OpenLineage console event, then tears the stack down.
 subclass). `just aip132-final-check` runs mypy on a fixture that must fail.
 `just pair-operator-guard` fails if a new `*To*Operator` class is defined
 outside an allowlist. Notes: [docs/aip132-final-and-pair-guard.md](docs/aip132-final-and-pair-guard.md).
+Notes for moving a Dag off a mapped per-pair file operator (`S3ToGCSOperator`,
+`GCSToS3Operator`, `S3ToAzureBlobStorageOperator`, and the others in the table
+there) are in
+[skills/aip132-transfer-migration/SKILL.md](skills/aip132-transfer-migration/SKILL.md).
 
 ## Quick start
 
@@ -105,6 +109,7 @@ experiments/              S3ToAzureBlobStorageOperator replace=False repro
 examples/                 TaskFlow-shaped hook usage, and the AIP-132 S3-to-GCS Dag
 src/aip132/               path helpers, thin FileTransferOperator, OpenLineage (optional extra)
 tools/pair_operator_guard/  AST guard: no new *To*Operator class outside the allowlist
+skills/aip132-transfer-migration/   how to move a mapped per-pair file operator onto copy_path
 ```
 
 Public names are re-exported from the package root:
