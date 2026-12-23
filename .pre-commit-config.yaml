@@ -1,0 +1,11 @@
+# Local hooks only. Install with: uvx pre-commit install
+repos:
+  - repo: local
+    hooks:
+      - id: pair-operator-guard
+        name: Reject a new *To*Operator class outside the allowlist
+        language: python
+        entry: python -m tools.pair_operator_guard
+        types: [python]
+        files: ^src/
+        pass_filenames: true
