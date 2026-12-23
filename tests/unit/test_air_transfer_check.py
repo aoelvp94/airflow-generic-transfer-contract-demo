@@ -147,6 +147,16 @@ def test_other_mapped_operators_are_flag_only() -> None:
             "S3ToAzureBlobStorageOperator(task_id='a', s3_bucket='b', container_name='c', replace=False)",
             "out/a.txt",
         ),
+        "S3ToSFTPOperator": (
+            "airflow.providers.amazon.aws.transfers.s3_to_sftp",
+            "S3ToSFTPOperator(task_id='s', s3_bucket='b', s3_key='pre/', sftp_path='/out/', s3_filenames='*')",
+            "sshfs",
+        ),
+        "S3ToFTPOperator": (
+            "airflow.providers.amazon.aws.transfers.s3_to_ftp",
+            "S3ToFTPOperator(task_id='f', s3_bucket='b', s3_key='pre/a.csv', ftp_path='/out/a.csv')",
+            "ftp://",
+        ),
         "LocalFilesystemToWasbOperator": (
             "airflow.providers.microsoft.azure.transfers.local_to_wasb",
             "LocalFilesystemToWasbOperator(task_id='u', file_path='/tmp/a', container_name='c', blob_name='a')",

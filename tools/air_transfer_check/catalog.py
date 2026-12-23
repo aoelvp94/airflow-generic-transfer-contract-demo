@@ -117,6 +117,30 @@ OPERATORS: dict[str, OperatorSpec] = {
             "no equivalent. execute returns a GCS URI.",
         ),
         _spec(
+            "S3ToSFTPOperator",
+            "airflow.providers.amazon.aws.transfers.s3_to_sftp",
+            "Flag only. Without s3_filenames this copies one key. With it, "
+            "\"*\" takes every key under s3_key, another string keeps keys "
+            "whose file name starts with it, and a list names exact "
+            "suffixes. sftp_filenames renames on the way. copy_path has no "
+            "file-name filter and no rename. Each key lands at sftp_path "
+            "plus its suffix under s3_key, and a key that resolves outside "
+            "sftp_path is refused. fail_on_file_not_exist=False skips a "
+            "missing key; copy_path raises. confirm stats the upload, and "
+            "execute returns None. sftp:// needs "
+            "apache-airflow-providers-sftp 5.7.0 or later with the sshfs "
+            "extra; this repository does not test it.",
+        ),
+        _spec(
+            "S3ToFTPOperator",
+            "airflow.providers.amazon.aws.transfers.s3_to_ftp",
+            "Flag only. No provider registers an ftp:// filesystem for "
+            "ObjectStoragePath, so FileTransferOperator cannot write to an "
+            "FTP server. s3_filenames and ftp_filenames select and rename "
+            "keys as in S3ToSFTPOperator, a key that resolves outside "
+            "ftp_path is refused, and execute returns None.",
+        ),
+        _spec(
             "LocalFilesystemToWasbOperator",
             "airflow.providers.microsoft.azure.transfers.local_to_wasb",
             "Flag only. The upload overwrites one blob on the WASB service. "
