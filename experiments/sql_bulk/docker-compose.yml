@@ -1,0 +1,21 @@
+# Isolated project names and dynamic loopback ports keep existing stacks untouched.
+services:
+  source:
+    image: postgres:16
+    environment: &pg-env
+      POSTGRES_USER: bulk
+      POSTGRES_PASSWORD: bulk
+      POSTGRES_DB: bulk
+    ports:
+      - "127.0.0.1::5432"
+    healthcheck: &pg-health
+      test: ["CMD-SHELL", "pg_isready -U bulk -d bulk"]
+      interval: 1s
+      timeout: 3s
+      retries: 60
+  destination:
+    image: postgres:16
+    environment: *pg-env
+    ports:
+      - "127.0.0.1::5432"
+    healthcheck: *pg-health

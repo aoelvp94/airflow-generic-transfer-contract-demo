@@ -1,0 +1,14 @@
+# Separate justfile: the root justfile is shared with open experiments.
+set working-directory := "../.."
+
+# Install only the default demo, pytest, and psycopg 3 in an isolated environment.
+aip132-sql-bulk-install:
+    uv venv experiments/sql_bulk/.venv --python 3.12
+    uv pip install --python experiments/sql_bulk/.venv/bin/python -e '.[dev,sql-bulk]'
+
+aip132-sql-bulk-test:
+    experiments/sql_bulk/.venv/bin/python -m pytest -v tests/sql_bulk/test_contract.py
+
+# Two isolated Postgres containers; pytest skips if Docker is unavailable.
+aip132-sql-bulk-integration:
+    experiments/sql_bulk/.venv/bin/python -m pytest -v -s tests/sql_bulk/test_postgres_integration.py
